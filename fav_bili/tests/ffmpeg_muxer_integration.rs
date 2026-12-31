@@ -407,6 +407,7 @@ async fn real_ffmpeg_audio_only_formats_durl_vn_and_comment_tag_roundtrip() {
                 audio: Some(audio.clone()),
                 output: out.clone(),
                 audio_format: Some(*fmt),
+                source_video_codec: None,
                 source_audio_codec: src_codec.map(str::to_owned),
                 metadata_comment: Some((*tag).to_owned()),
             })
@@ -452,6 +453,7 @@ async fn real_ffmpeg_audio_only_formats_durl_vn_and_comment_tag_roundtrip() {
                 audio: None,
                 output: out.clone(),
                 audio_format: Some(fmt),
+                source_video_codec: None,
                 source_audio_codec: None,
                 metadata_comment: Some(tag.to_owned()),
             })
@@ -475,5 +477,236 @@ async fn real_ffmpeg_audio_only_formats_durl_vn_and_comment_tag_roundtrip() {
     assert!(
         list_part_files(&output_dir).is_empty(),
         "no stale .part files may remain"
+    );
+}
+
+fn assert_moov_before_mdat(path: &Path) {
+    let bytes = std::fs::read(path).expect("read muxed mp4");
+    let mut offset = 0usize;
+    let mut moov_pos: Option<usize> = None;
+    let mut mdat_pos: Option<usize> = None;
+    while offset + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as u64;
+        let box_type = &bytes[offset + 4..offset + 8];
+        if box_type == b"moov" && moov_pos.is_none() {
+            moov_pos = Some(offset);
+        } else if box_type == b"mdat" && mdat_pos.is_none() {
+            mdat_pos = Some(offset);
+        }
+        let header_step = match size {
+            0 => break,
+            1 => {
+                if offset + 16 > bytes.len() {
+                    break;
+                }
+                u64::from_be_bytes(bytes[offset + 8..offset + 16].try_into().unwrap())
+            }
+            n => n,
+        };
+        if header_step < 8 {
+            break;
+        }
+        let next = offset.saturating_add(usize::try_from(header_step).unwrap_or(usize::MAX));
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+    let moov = moov_pos.unwrap_or_else(|| panic!("missing moov box in {}", path.display()));
+    let mdat = mdat_pos.unwrap_or_else(|| panic!("missing mdat box in {}", path.display()));
+    assert!(
+        moov < mdat,
+        "expected faststart moov ({moov}) before mdat ({mdat}) in {}",
+        path.display()
+    );
+}
+
+#[tokio::test]
+async fn real_ffmpeg_hevc_mp4_sets_hvc1_tag_and_faststart_while_avc_keeps_avc1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_mpeg4_v, audio) = common::generate_tiny_av_streams(tmp.path());
+    let output_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&output_dir).unwrap();
+
+    // Generate a tiny HEVC stream tagged as hev1 (matching Bilibili DASH).
+    let hevc_in = tmp.path().join("in_hev1.mp4");
+    let hevc_gen = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=0.2",
+            "-c:v",
+            "libx265",
+            "-tag:v",
+            "hev1",
+        ])
+        .arg(&hevc_in)
+        .status()
+        .expect("run ffmpeg to generate hev1 sample");
+    assert!(hevc_gen.success(), "ffmpeg failed generating hev1 sample");
+    assert_eq!(
+        ffprobe_stream_entries(&hevc_in, "stream=codec_tag_string"),
+        vec!["hev1"]
+    );
+
+    let muxer = FfmpegMuxer::new(None);
+    let hevc_out = output_dir.join("out_hevc.mp4");
+    muxer
+        .mux(MuxRequest {
+            video: Some(hevc_in),
+            audio: Some(audio.clone()),
+            output: hevc_out.clone(),
+            source_video_codec: Some("hev1.1.6.L120.90".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("HEVC mux should succeed");
+
+    assert!(
+        ffprobe_stream_entries(&hevc_out, "stream=codec_name")
+            .iter()
+            .any(|c| c == "hevc")
+    );
+    let hevc_tag = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_tag_string",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&hevc_out)
+        .output()
+        .expect("ffprobe hevc tag");
+    assert!(hevc_tag.status.success());
+    assert_eq!(String::from_utf8_lossy(&hevc_tag.stdout).trim(), "hvc1");
+    assert_moov_before_mdat(&hevc_out);
+
+    // Generate a tiny H.264 stream and ensure AVC keeps avc1 (not rewritten to hvc1).
+    let avc_in = tmp.path().join("in_avc1.mp4");
+    let avc_gen = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=0.2",
+            "-c:v",
+            "libx264",
+        ])
+        .arg(&avc_in)
+        .status()
+        .expect("run ffmpeg to generate avc1 sample");
+    assert!(avc_gen.success(), "ffmpeg failed generating avc1 sample");
+
+    let avc_out = output_dir.join("out_avc.mp4");
+    muxer
+        .mux(MuxRequest {
+            video: Some(avc_in),
+            audio: Some(audio),
+            output: avc_out.clone(),
+            source_video_codec: Some("avc1.640032".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("AVC mux should succeed");
+
+    let avc_tag = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_tag_string",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&avc_out)
+        .output()
+        .expect("ffprobe avc tag");
+    assert!(avc_tag.status.success());
+    assert_eq!(String::from_utf8_lossy(&avc_tag.stdout).trim(), "avc1");
+    assert_moov_before_mdat(&avc_out);
+}
+
+#[tokio::test]
+async fn real_ffmpeg_mux_and_ffprobe_handle_special_dash_and_punctuation_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (video, audio) = common::generate_tiny_av_streams(tmp.path());
+    let muxer = FfmpegMuxer::new(None);
+
+    let dash_dir = tmp.path().join("-dash-dir");
+    std::fs::create_dir_all(&dash_dir).unwrap();
+    let dash_in = dash_dir.join("-in,sample.mp4");
+    std::fs::copy(&video, &dash_in).unwrap();
+
+    let dash_out = dash_dir.join("-out,result.mp4");
+    let tag = "fav:aid=42;cid=99";
+    muxer
+        .mux(MuxRequest {
+            video: Some(dash_in),
+            audio: Some(audio.clone()),
+            output: dash_out.clone(),
+            metadata_comment: Some(tag.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("mux with leading dash and comma paths should succeed");
+    assert!(dash_out.is_file());
+    assert_eq!(
+        muxer.read_comment_tag(&dash_out).await.unwrap().as_deref(),
+        Some(tag)
+    );
+
+    #[cfg(unix)]
+    {
+        let proto_dir = tmp.path().join("proto:dir");
+        std::fs::create_dir_all(&proto_dir).unwrap();
+        let proto_out = proto_dir.join("-title:1,2.mp4");
+        muxer
+            .mux(MuxRequest {
+                video: Some(video.clone()),
+                audio: Some(audio.clone()),
+                output: proto_out.clone(),
+                metadata_comment: Some(tag.to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("mux with colon/comma/dash path should succeed");
+        assert!(proto_out.is_file());
+        assert_eq!(
+            muxer.read_comment_tag(&proto_out).await.unwrap().as_deref(),
+            Some(tag)
+        );
+    }
+
+    let safe_name = fav_bili::downloader::build_safe_filename(42, "-50℃ 标题", 1, "-P1", false, "mp4");
+    let safe_out = dash_dir.join(&safe_name);
+    muxer
+        .mux(MuxRequest {
+            video: Some(video),
+            audio: Some(audio),
+            output: safe_out.clone(),
+            metadata_comment: Some(tag.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("mux with build_safe_filename dash title should succeed");
+    assert!(safe_out.is_file());
+    assert_eq!(
+        muxer.read_comment_tag(&safe_out).await.unwrap().as_deref(),
+        Some(tag)
     );
 }

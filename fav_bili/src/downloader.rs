@@ -15,7 +15,7 @@ use crate::{
     api::{BiliClient, DownloadOptions, DownloadProgress},
     muxer::{MuxRequest, Muxer},
     payload::DashPayload,
-    response::{DashData, select_best_audio, select_video_stream},
+    response::{DashData, DashStream, select_best_audio, select_video_stream},
     state::{AudioFormat, VideoClarity, VideoCodec},
     table::head,
 };
@@ -134,6 +134,20 @@ pub struct DownloadedPageInfo {
     pub full_path: PathBuf,
     pub file_size: u64,
     pub file_inode: Option<u64>,
+}
+
+fn video_codec_hint(stream: &DashStream) -> Option<String> {
+    let trimmed = stream.codecs.trim();
+    if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        match stream.codecid {
+            7 => Some("avc".to_string()),
+            12 => Some("hevc".to_string()),
+            13 => Some("av1".to_string()),
+            _ => None,
+        }
+    }
 }
 
 /// Format the embedded container metadata comment tag used for cross-disk rename reconciliation.
@@ -295,6 +309,7 @@ pub async fn download_and_mux_page(
                     audio: Some(a_part.clone()),
                     output: output_path.clone(),
                     audio_format: Some(params.audio_format),
+                    source_video_codec: None,
                     source_audio_codec: Some(best_audio.codecs.clone()),
                     metadata_comment: comment_tag,
                 })
@@ -438,6 +453,7 @@ pub async fn download_and_mux_page(
                 audio: a_part.clone(),
                 output: output_path.clone(),
                 audio_format: None,
+                source_video_codec: best_video.as_ref().and_then(video_codec_hint),
                 source_audio_codec: best_audio.as_ref().map(|a| a.codecs.clone()),
                 metadata_comment: comment_tag,
             })
@@ -499,6 +515,7 @@ pub async fn download_and_mux_page(
                 audio: None,
                 output: output_path.clone(),
                 audio_format,
+                source_video_codec: None,
                 source_audio_codec: None,
                 metadata_comment: comment_tag,
             })
@@ -895,5 +912,51 @@ mod tests {
             resumable.exists(),
             "non-ephemeral .part must be preserved for fav pull resume"
         );
+    }
+
+    #[test]
+    fn video_codec_hint_prefers_codecs_and_falls_back_to_codecid() {
+        let mk = |codecs: &str, codecid: u32| DashStream {
+            id: 80,
+            base_url: url::Url::parse("https://cdn.example/v.m4s").unwrap(),
+            backup_url: vec![],
+            mime_type: "video/mp4".to_string(),
+            codecs: codecs.to_string(),
+            bandwidth: 1_000_000,
+            width: 1920,
+            height: 1080,
+            codecid,
+        };
+
+        assert_eq!(
+            video_codec_hint(&mk("hev1.1.6.L120.90", 12)).as_deref(),
+            Some("hev1.1.6.L120.90")
+        );
+        assert_eq!(video_codec_hint(&mk("", 12)).as_deref(), Some("hevc"));
+        assert_eq!(
+            video_codec_hint(&mk("dvh1.05.06", 12)).as_deref(),
+            Some("dvh1.05.06")
+        );
+        assert_eq!(video_codec_hint(&mk("", 7)).as_deref(), Some("avc"));
+        assert_eq!(video_codec_hint(&mk("", 13)).as_deref(), Some("av1"));
+        assert_eq!(video_codec_hint(&mk("  ", 99)), None);
+    }
+
+    #[test]
+    fn dash_prefixed_titles_produce_safe_filenames_without_leading_dash() {
+        for (title, part, only_one) in [
+            ("-50℃极限挑战", "", true),
+            ("---", "-P1", false),
+            ("-P1", "-part", false),
+        ] {
+            let name = build_safe_filename(42, title, 1, part, only_one, "mp4");
+            assert!(name.starts_with("42-"), "name: {name}");
+            assert!(!name.starts_with('-'), "name must not start with '-': {name}");
+            assert!(name.ends_with(".mp4"), "name: {name}");
+            assert!(name.len() <= MAX_FILENAME_BYTES, "name too long: {name}");
+            if !only_one {
+                assert!(name.contains("(1)"), "missing page marker: {name}");
+            }
+        }
     }
 }
