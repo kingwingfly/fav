@@ -44,7 +44,7 @@ async fn ensure_media_exists(ctx: &AppContext, aid: i64, raw: &str) -> AppResult
     }
 }
 
-async fn resolve_media_ids(ctx: &AppContext, targets: &[String]) -> AppResult<Vec<i64>> {
+pub(crate) async fn resolve_media_ids(ctx: &AppContext, targets: &[String]) -> AppResult<Vec<i64>> {
     let idents = parse_media_idents(targets).map_err(AppError::usage)?;
     let mut ids = Vec::with_capacity(idents.len());
     for (raw, ident) in targets.iter().zip(idents) {

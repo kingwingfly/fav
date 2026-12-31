@@ -20,15 +20,18 @@ use fav_bili::{
         like::{LikeOptions, like},
         media::{MediaResetOptions, reset as media_reset},
         pull::{PullOptions, pull},
+        rename::{RenameItemStatus, RenameOptions, rename, rename_with_report},
     },
     config::{Config, Workspace},
     context::{AppContext, RuntimeOptions},
     cookies::parse_cookie_header,
     db::{Db, PullFilter},
-    entity::{account, media, media_set, set, set_account, up, up_account},
+    downloader::file_size_and_inode,
+    entity::{account, media, media_set, media_up, set, set_account, up, up_account},
     error::ExitKind,
     id_parse::aid_to_bvid,
     muxer::{FfmpegMuxer, Muxer, test_support::MockMuxer},
+    naming::FilenameStyle,
     reconcile::reconcile_completed_medias,
     state::{
         AccountState, AudioFormat, MediaPageState, MediaState, MediaType, SetKind, SetState,
@@ -4435,4 +4438,544 @@ async fn pull_multi_account_scoping_and_shared_permission_denied_handoff() {
         before_503 + 1,
         "shared media under --force must not be downloaded twice across accounts"
     );
+}
+
+#[tokio::test]
+async fn rename_fetch_missing_meta_backfills_up_and_legacy_pages_and_handles_auth_expiry() {
+    let mut state = MockState::default();
+    state
+        .accounts_by_sessdata
+        .insert("sess_ok".to_owned(), MockAccount::active(1001, "Alice"));
+
+    // Media 170001: 0-page legacy multi-page media + missing UP name -> `/view` returns UP + 2 pages!
+    state.views.insert(
+        170_001,
+        MockViewResponse::Ok {
+            aid: 170_001,
+            bvid: "BV17x411w7KC".to_owned(),
+            title: "Rust 课程".to_owned(),
+            owner: MockUp {
+                mid: 700,
+                name: "林亦LYi".to_owned(),
+            },
+            pages: vec![
+                MockPage {
+                    cid: 5001,
+                    page: 1,
+                    part: "入门".to_owned(),
+                },
+                MockPage {
+                    cid: 5002,
+                    page: 2,
+                    part: "进阶".to_owned(),
+                },
+            ],
+        },
+    );
+    // Media 455017605: 0-page legacy media with 1 markerless file on disk while `/view` reports
+    // 2 pages -> Phase 2 matches it as legacy, then `--fetch-missing-meta` 1-to-1 verification
+    // MUST reject it as `SkippedLegacyAmbiguous` without backfilling `media_page`!
+    state.views.insert(
+        455_017_605,
+        MockViewResponse::Ok {
+            aid: 455_017_605,
+            bvid: "BV1Q541167Qg".to_owned(),
+            title: "AmbigCourse".to_owned(),
+            owner: MockUp {
+                mid: 700,
+                name: "林亦LYi".to_owned(),
+            },
+            pages: vec![
+                MockPage {
+                    cid: 6001,
+                    page: 1,
+                    part: "PartA".to_owned(),
+                },
+                MockPage {
+                    cid: 6002,
+                    page: 2,
+                    part: "PartB".to_owned(),
+                },
+            ],
+        },
+    );
+    // Media 2: missing UP and `/view` returns transient `-412` -> `fetch_errors == 1`, PartialFailure (4).
+    state.views.insert(
+        2,
+        MockViewResponse::Error {
+            code: -412,
+            message: "rate limited".to_owned(),
+        },
+    );
+
+    let server = MockBiliServer::start(state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Workspace::new(tmp.path().join("ws"));
+    ws.ensure_dirs().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_account(account::Model {
+        account_id: 1001,
+        name: "Alice".to_owned(),
+        cookies: "SESSDATA=sess_ok; bili_jct=csrf".to_owned(),
+        state: AccountState::Active.to_string(),
+        refresh_token: None,
+    })
+    .await
+    .unwrap();
+    db.upsert_sets([set::Model {
+        set_id: 10,
+        name: "Main".to_owned(),
+        count: 3,
+        state: SetState::Active.to_string(),
+        kind: SetKind::Created.to_string(),
+        owner_mid: Some(1001),
+        sync_complete: true,
+        resume_page: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_set_accounts([set_account::Model {
+        set_id: 10,
+        account_id: 1001,
+    }])
+    .await
+    .unwrap();
+    db.upsert_medias([
+        media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "Rust 课程".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        },
+        media::Model {
+            id: 455_017_605,
+            bv_id: "BV1Q541167Qg".to_owned(),
+            title: "AmbigCourse".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        },
+        media::Model {
+            id: 2,
+            bv_id: "BV1xx411c7mD".to_owned(),
+            title: "NoUpRateLimited".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_media_sets([
+        media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        },
+        media_set::Model {
+            id: 455_017_605,
+            set_id: 10,
+        },
+        media_set::Model { id: 2, set_id: 10 },
+    ])
+    .await
+    .unwrap();
+
+    // Disk files:
+    // - 170001: 2 canonical legacy pages
+    std::fs::write(out_dir.join("170001-Rust 课程(1)-入门.mp4"), b"p1").unwrap();
+    std::fs::write(out_dir.join("170001-Rust 课程(2)-进阶.mp4"), b"p2").unwrap();
+    // - 455017605: 1 markerless file on disk while `/view` has 2 pages (cannot match 1-to-1!)
+    let amb1 = out_dir.join("455017605-AmbigCourse.mp4");
+    std::fs::write(&amb1, b"a").unwrap();
+    // - 2: tracked page missing UP
+    let f2 = out_dir.join("2-NoUpRateLimited.mp4");
+    std::fs::write(&f2, b"two").unwrap();
+    let (s2, i2) = file_size_and_inode(&f2);
+    db.mark_page_completed(
+        2,
+        7001,
+        1,
+        "".to_owned(),
+        "2-NoUpRateLimited.mp4".to_owned(),
+        s2,
+        i2,
+    )
+    .await
+    .unwrap();
+
+    let ctx = AppContext::for_test(
+        ws,
+        Config::default(),
+        db,
+        Arc::new(MockMuxer::succeeding()),
+        server.client_config(),
+    );
+
+    // 1. Apply with `--fetch-missing-meta`:
+    //    - 170001 gets UP backfilled + 2 `media_page` rows backfilled + renamed!
+    //    - 455017605 gets `SkippedLegacyAmbiguous` (0 `media_page` rows written, files untouched!).
+    //    - 2 gets `fetch_errors == 1` and still renames offline without UP!
+    let rep = rename_with_report(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.renamed, 3);
+    assert_eq!(rep.skipped_legacy_ambiguous, 1);
+    assert_eq!(rep.fetch_errors, 1);
+
+    // Verify 170001 UP + `media_page` backfill in DB and files on disk
+    assert!(
+        out_dir
+            .join("林亦LYi - Rust 课程 - P01 入门 [BV17x411w7KC].mp4")
+            .is_file()
+    );
+    assert!(
+        out_dir
+            .join("林亦LYi - Rust 课程 - P02 进阶 [BV17x411w7KC].mp4")
+            .is_file()
+    );
+    let backfilled_pages = ctx.db.pages_for_media(170_001).await.unwrap();
+    assert_eq!(backfilled_pages.len(), 2);
+    assert_eq!(backfilled_pages[0].cid, 5001);
+    assert_eq!(backfilled_pages[1].cid, 5002);
+    let ups = ctx.db.primary_ups_for_media_ids(&[170_001]).await.unwrap();
+    assert_eq!(ups.get(&170_001).map(|(_, n)| n.as_str()), Some("林亦LYi"));
+
+    // Verify 455017605 remained untouched with 0 `media_page` rows
+    assert!(
+        ctx.db
+            .pages_for_media(455_017_605)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(amb1.is_file());
+    assert!(
+        rep.items
+            .iter()
+            .any(|i| i.media_id == 455_017_605
+                && i.status == RenameItemStatus::SkippedLegacyAmbiguous)
+    );
+
+    // Verify offline re-run for 170001 is now 100% Unchanged!
+    let rep_idem = rename_with_report(
+        &ctx,
+        RenameOptions {
+            targets: vec!["BV17x411w7KC".to_owned()],
+            style: Some(FilenameStyle::Readable),
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_idem.renamed, 0);
+    assert_eq!(rep_idem.unchanged, 2);
+
+    // 2. CLI `rename()` with fetch error on Media 2 (already at target, but still lacking UP ->
+    //    `--fetch-missing-meta` hits `-412` again) MUST exit PartialFailure (4)!
+    let err_partial = rename(
+        &ctx,
+        RenameOptions {
+            targets: vec!["BV1xx411c7mD".to_owned()],
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            format: OutputFormat::Ids,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_partial.kind(), ExitKind::PartialFailure);
+
+    // 3. When ALL active accounts return `-101`:
+    //    - non-TTY without `--apply`/`--dry-run` fails fast with ExitKind::Usage (2) making ZERO
+    //      HTTP requests and leaving account state Active!
+    //    - dry-run returns ExitKind::Auth (3) WITHOUT mutating account state in DB!
+    //    - apply returns ExitKind::Auth (3) AND marks account Expired in DB!
+    server.state.lock().unwrap().views.insert(
+        2,
+        MockViewResponse::Error {
+            code: -101,
+            message: "not logged in".to_owned(),
+        },
+    );
+    server.clear_requests();
+    let err_non_tty_fetch = rename_with_report(
+        &ctx,
+        RenameOptions {
+            targets: vec!["BV1xx411c7mD".to_owned()],
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: false,
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_non_tty_fetch.kind(), ExitKind::Usage);
+    assert!(
+        server.requests_for("/x/web-interface/wbi/view").is_empty(),
+        "non-TTY without --apply/--dry-run must NOT issue network calls before Exit 2"
+    );
+    assert_eq!(
+        ctx.db.get_account(1001).await.unwrap().state,
+        AccountState::Active.as_str(),
+        "non-TTY fail-fast must NOT mutate account state"
+    );
+
+    let err_auth_dry = rename_with_report(
+        &ctx,
+        RenameOptions {
+            targets: vec!["BV1xx411c7mD".to_owned()],
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_auth_dry.kind(), ExitKind::Auth);
+    assert_eq!(
+        ctx.db.get_account(1001).await.unwrap().state,
+        AccountState::Active.as_str(),
+        "--dry-run must NOT mutate account state on -101"
+    );
+
+    let err_auth_apply = rename_with_report(
+        &ctx,
+        RenameOptions {
+            targets: vec!["BV1xx411c7mD".to_owned()],
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_auth_apply.kind(), ExitKind::Auth);
+    assert_eq!(
+        ctx.db.get_account(1001).await.unwrap().state,
+        AccountState::Expired.as_str(),
+        "apply mode must mark account Expired on -101"
+    );
+}
+
+#[tokio::test]
+async fn cli_binary_rename_dry_run_lock_free_apply_save_config_idempotent_and_non_tty_exit_2() {
+    let bin = env!("CARGO_BIN_EXE_fav");
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("ws");
+    let out_dir = tmp.path().join("videos");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let ws = Workspace::new(ws_dir.clone());
+    ws.ensure_dirs().unwrap();
+    let db = Db::open_or_create(&ws.db_path()).await.unwrap();
+    db.upsert_account(account::Model {
+        account_id: 1,
+        name: "Alice".to_owned(),
+        cookies: "SESSDATA=s".to_owned(),
+        state: AccountState::Active.to_string(),
+        refresh_token: None,
+    })
+    .await
+    .unwrap();
+    db.upsert_sets([set::Model {
+        set_id: 10,
+        name: "Main".to_owned(),
+        count: 1,
+        state: SetState::Active.to_string(),
+        kind: SetKind::Created.to_string(),
+        owner_mid: Some(1),
+        sync_complete: true,
+        resume_page: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_set_accounts([set_account::Model {
+        set_id: 10,
+        account_id: 1,
+    }])
+    .await
+    .unwrap();
+    db.upsert_ups([up::Model {
+        up_id: 100,
+        name: "影视飓风".to_owned(),
+        state: UpState::Inactive.to_string(),
+        sync_complete: false,
+        resume_page: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_medias([media::Model {
+        id: 170_001,
+        bv_id: "BV17x411w7KC".to_owned(),
+        title: "Demo".to_owned(),
+        r#type: MediaType::Video.to_string(),
+        state: MediaState::Completed.to_string(),
+        retry_count: 0,
+        last_error: None,
+        updated_at: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_media_sets([media_set::Model {
+        id: 170_001,
+        set_id: 10,
+    }])
+    .await
+    .unwrap();
+    db.upsert_owner_media_ups([media_up::Model {
+        id: 170_001,
+        up_id: 100,
+        from_up_feed: false,
+        is_owner: true,
+    }])
+    .await
+    .unwrap();
+
+    let orig = out_dir.join("170001-Demo.mp4");
+    std::fs::write(&orig, b"video-payload").unwrap();
+    let (sz, ino) = file_size_and_inode(&orig);
+    db.mark_page_completed(
+        170_001,
+        1001,
+        1,
+        "".to_owned(),
+        "170001-Demo.mp4".to_owned(),
+        sz,
+        ino,
+    )
+    .await
+    .unwrap();
+    drop(db);
+
+    // 1. `--dry-run` MUST succeed lock-free even while another process holds `WorkspaceLock`!
+    let lock = ws.acquire_lock().expect("acquire workspace lock");
+    let dry_out = Command::new(bin)
+        .args([
+            "-C",
+            ws_dir.to_str().unwrap(),
+            "rename",
+            "--to",
+            "readable",
+            "--dry-run",
+            "--json",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "rename --dry-run must succeed while WorkspaceLock is held: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry_out.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["planned"], 1);
+    assert_eq!(dry_json["target_style"], "readable");
+    assert!(orig.is_file());
+
+    // 2. Non-TTY without `--apply` or `--dry-run` fails fast with Exit 2 (Usage) BEFORE acquiring
+    //    `WorkspaceLock` (still held!), with empty stdout and untouched disk!
+    let non_tty = Command::new(bin)
+        .args([
+            "-C",
+            ws_dir.to_str().unwrap(),
+            "rename",
+            "--to",
+            "readable",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(non_tty.status.code(), Some(2));
+    assert!(non_tty.stdout.is_empty());
+    assert!(orig.is_file());
+    drop(lock);
+
+    // 3. `fav mv --to readable --save-config --apply --json` executes rename & saves config!
+    let apply_out = Command::new(bin)
+        .args([
+            "-C",
+            ws_dir.to_str().unwrap(),
+            "mv",
+            "--to",
+            "readable",
+            "--save-config",
+            "--apply",
+            "--json",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "fav mv --apply failed: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: serde_json::Value =
+        serde_json::from_slice(&apply_out.stdout).expect("valid apply JSON");
+    assert_eq!(apply_json["renamed"], 1);
+    assert_eq!(apply_json["config_saved"], true);
+    assert!(out_dir.join("影视飓风 - Demo [BV17x411w7KC].mp4").is_file());
+    assert!(!orig.exists());
+
+    // 4. `fav migrate --apply --json` (omitting `--to`!) reads persisted `readable` from `.fav/config.toml`
+    //    and succeeds idempotently with 0 renamed, 1 unchanged!
+    let idem_out = Command::new(bin)
+        .args([
+            "-C",
+            ws_dir.to_str().unwrap(),
+            "migrate",
+            "--apply",
+            "--json",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        idem_out.status.success(),
+        "fav migrate idempotent re-run failed: {}",
+        String::from_utf8_lossy(&idem_out.stderr)
+    );
+    let idem_json: serde_json::Value =
+        serde_json::from_slice(&idem_out.stdout).expect("valid idempotent JSON");
+    assert_eq!(idem_json["target_style"], "readable");
+    assert_eq!(idem_json["renamed"], 0);
+    assert_eq!(idem_json["unchanged"], 1);
 }

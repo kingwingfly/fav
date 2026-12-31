@@ -1167,6 +1167,26 @@ pub fn extract_canonical_page_marker(
     })
 }
 
+/// Extract `(page, part)` from a canonical page marker on `path`, stripping trailing `[BV...]` /
+/// `[av...]` / ` (N)` conflict suffix from the returned part text.
+pub fn extract_canonical_page_and_part(
+    path: &Path,
+    media_title: &str,
+    up_name: Option<&str>,
+) -> Option<(i32, String)> {
+    let stem = path.file_stem()?.to_str()?;
+    let ident = parse_file_identity(stem);
+    let core_stem = stem[..ident.core_stem_end.min(stem.len())].trim_end();
+    let marker = extract_canonical_page_marker(path, media_title, up_name)?;
+    let part = marker
+        .part_start
+        .and_then(|start| core_stem.get(start..))
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    Some((marker.page, part))
+}
+
 /// Evaluate how well `path`'s filename matches `(page_num, part)` for a video with
 /// `(media_title, up_name)`, returning a 5-valued [`PageMatchResult`] with strict contradiction
 /// propagation (no unbounded substring fallback).
