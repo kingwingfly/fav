@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     api::{BiliClient, DownloadOptions, DownloadProgress},
     muxer::{MuxRequest, Muxer},
+    naming::{FilenameContext, FilenameStyle, build_media_path},
     payload::DashPayload,
     response::{DashData, DashStream, select_best_audio, select_video_stream},
     state::{AudioFormat, VideoClarity, VideoCodec},
@@ -40,6 +41,7 @@ pub struct StreamDownloadParams {
     /// PID + atomic sequence number to avoid collisions across concurrent processes and are
     /// always removed on drop (success, error, mux failure, or cancellation).
     pub ephemeral_staging: bool,
+    pub filename_style: FilenameStyle,
 }
 
 impl Default for StreamDownloadParams {
@@ -52,6 +54,7 @@ impl Default for StreamDownloadParams {
             limit_rate: None,
             try_look: false,
             ephemeral_staging: false,
+            filename_style: FilenameStyle::Legacy,
         }
     }
 }
@@ -108,16 +111,37 @@ fn build_staging_part_path(
 pub struct PageTarget<'a> {
     pub aid: i64,
     pub bv_id: &'a str,
+    pub up_name: Option<&'a str>,
+    pub up_id: Option<i64>,
     pub title: &'a str,
     pub cid: i64,
     pub page: i64,
+    pub total_pages: usize,
     pub part: &'a str,
-    pub only_one_page: bool,
 }
 
-impl PageTarget<'_> {
+impl<'a> PageTarget<'a> {
+    pub fn only_one_page(&self) -> bool {
+        self.total_pages <= 1 && self.page <= 1
+    }
+
+    pub fn filename_context(&self, ext: &'a str) -> FilenameContext<'a> {
+        FilenameContext {
+            aid: self.aid,
+            bv_id: self.bv_id,
+            up_name: self.up_name,
+            up_id: self.up_id,
+            title: self.title,
+            cid: Some(self.cid),
+            page: self.page,
+            total_pages: self.total_pages,
+            part: self.part,
+            ext,
+        }
+    }
+
     pub fn progress_label(&self) -> String {
-        if self.only_one_page {
+        if self.only_one_page() {
             self.title.to_string()
         } else if self.part.trim().is_empty() {
             format!("{} (P{})", self.title, self.page)
@@ -210,14 +234,29 @@ pub fn metadata_size_and_inode(meta: &std::fs::Metadata) -> (u64, Option<u64>) {
     (size, inode)
 }
 
-/// Resolve a recorded `local_path` (relative to `output_dir` or absolute).
+/// Resolve a recorded `local_path` (relative to `output_dir` or absolute), handling both POSIX `/`
+/// and legacy Windows `\` separators in relative paths.
 pub fn resolve_recorded_path(output_dir: &Path, recorded: &str) -> PathBuf {
     let p = Path::new(recorded);
     if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        output_dir.join(p)
+        return p.to_path_buf();
     }
+    let bytes = recorded.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return p.to_path_buf();
+    }
+    let mut out = output_dir.to_path_buf();
+    for seg in recorded.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        out.push(seg);
+    }
+    out
 }
 
 /// Predict the dry-run output filename extension given audio extraction settings.
@@ -295,15 +334,8 @@ pub async fn download_and_mux_page(
             finish_pb(pb);
             res?;
 
-            let file_name = build_safe_filename(
-                target.aid,
-                target.title,
-                target.page,
-                target.part,
-                target.only_one_page,
-                ext,
-            );
-            let output_path = output_dir.join(&file_name);
+            let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
+            let output_path = output_dir.join(&rendered.rel_path);
 
             muxer
                 .mux(MuxRequest {
@@ -318,7 +350,7 @@ pub async fn download_and_mux_page(
                 .await?;
 
             let _ = tokio::fs::remove_file(&a_part).await;
-            return finalize_page_info(file_name, output_path).await;
+            return finalize_page_info(rendered.db_local_path, output_path).await;
         }
 
         let best_video = select_video_stream(
@@ -439,15 +471,8 @@ pub async fn download_and_mux_page(
             _ => unreachable!("stream and part path options are constructed together"),
         }
 
-        let file_name = build_safe_filename(
-            target.aid,
-            target.title,
-            target.page,
-            target.part,
-            target.only_one_page,
-            ext,
-        );
-        let output_path = output_dir.join(&file_name);
+        let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
+        let output_path = output_dir.join(&rendered.rel_path);
 
         muxer
             .mux(MuxRequest {
@@ -469,7 +494,7 @@ pub async fn download_and_mux_page(
             let _ = tokio::fs::remove_file(ap).await;
         }
 
-        return finalize_page_info(file_name, output_path).await;
+        return finalize_page_info(rendered.db_local_path, output_path).await;
     }
 
     // Legacy non-DASH `durl` fallback.
@@ -502,15 +527,8 @@ pub async fn download_and_mux_page(
             ("mp4", None)
         };
 
-        let file_name = build_safe_filename(
-            target.aid,
-            target.title,
-            target.page,
-            target.part,
-            target.only_one_page,
-            ext,
-        );
-        let output_path = output_dir.join(&file_name);
+        let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
+        let output_path = output_dir.join(&rendered.rel_path);
         muxer
             .mux(MuxRequest {
                 video: Some(part_path.clone()),
@@ -523,7 +541,7 @@ pub async fn download_and_mux_page(
             })
             .await?;
         let _ = tokio::fs::remove_file(part_path).await;
-        return finalize_page_info(file_name, output_path).await;
+        return finalize_page_info(rendered.db_local_path, output_path).await;
     }
 
     Err(anyhow!(
@@ -993,11 +1011,13 @@ mod tests {
         let target = PageTarget {
             aid: 42,
             bv_id: "BV1xx411c7mD",
+            up_name: Some("Tester"),
+            up_id: Some(7),
             title: "Codec Wiring Test",
             cid: 1001,
             page: 1,
+            total_pages: 1,
             part: "",
-            only_one_page: true,
         };
         let mk_stream = |id: u32, path: &str, mime: &str, codecs: &str, codecid: u32| DashStream {
             id,
@@ -1194,5 +1214,161 @@ mod tests {
                 assert!(name.contains("(1)"), "missing page marker: {name}");
             }
         }
+    }
+
+    #[test]
+    fn resolve_recorded_path_handles_posix_and_windows_separators() {
+        let base = Path::new("/archive/videos");
+        assert_eq!(
+            resolve_recorded_path(base, "UP主/clip [BV17x411w7KC].mp4"),
+            base.join("UP主").join("clip [BV17x411w7KC].mp4")
+        );
+        assert_eq!(
+            resolve_recorded_path(base, r"UP主\nested\clip [BV17x411w7KC].mp4"),
+            base.join("UP主")
+                .join("nested")
+                .join("clip [BV17x411w7KC].mp4")
+        );
+        assert_eq!(
+            resolve_recorded_path(base, "/abs/path/video.mp4"),
+            PathBuf::from("/abs/path/video.mp4")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_and_mux_page_applies_readable_and_by_up_filename_styles() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        use crate::{api::BiliClientConfig, muxer::test_support::MockMuxer, response::Dash};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let payload = b"fake-stream-bytes";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let tmp_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let client = BiliClient::with_config("", BiliClientConfig::default()).unwrap();
+        let muxer = MockMuxer::succeeding();
+        let target = PageTarget {
+            aid: 170_001,
+            bv_id: "BV17x411w7KC",
+            up_name: Some("影视飓风"),
+            up_id: Some(946_974),
+            title: "摄影教程",
+            cid: 279_786,
+            page: 2,
+            total_pages: 12,
+            part: "构图基础",
+        };
+        let mk_dash = || DashData {
+            quality: 80,
+            dash: Some(Dash {
+                video: vec![DashStream {
+                    id: 80,
+                    base_url: url::Url::parse(&format!("http://{addr}/v.m4s")).unwrap(),
+                    backup_url: vec![],
+                    mime_type: "video/mp4".to_owned(),
+                    codecs: "avc1.640028".to_owned(),
+                    bandwidth: 1_000_000,
+                    width: 1920,
+                    height: 1080,
+                    codecid: 7,
+                }],
+                audio: vec![DashStream {
+                    id: 30280,
+                    base_url: url::Url::parse(&format!("http://{addr}/a.m4s")).unwrap(),
+                    backup_url: vec![],
+                    mime_type: "audio/mp4".to_owned(),
+                    codecs: "mp4a.40.2".to_owned(),
+                    bandwidth: 192_000,
+                    width: 0,
+                    height: 0,
+                    codecid: 0,
+                }],
+                ..Default::default()
+            }),
+            durl: vec![],
+            accept_quality: vec![],
+            accept_description: vec![],
+        };
+
+        let readable_info = download_and_mux_page(
+            &client,
+            &muxer,
+            &target,
+            mk_dash(),
+            &out_dir,
+            &tmp_dir,
+            &StreamDownloadParams {
+                ephemeral_staging: true,
+                filename_style: FilenameStyle::Readable,
+                ..Default::default()
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            readable_info.file_name,
+            "影视飓风 - 摄影教程 - P02 构图基础 [BV17x411w7KC].mp4"
+        );
+        assert!(readable_info.full_path.is_file());
+
+        let by_up_info = download_and_mux_page(
+            &client,
+            &muxer,
+            &target,
+            mk_dash(),
+            &out_dir,
+            &tmp_dir,
+            &StreamDownloadParams {
+                ephemeral_staging: true,
+                filename_style: FilenameStyle::ByUp,
+                ..Default::default()
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            by_up_info.file_name,
+            "影视飓风/摄影教程 - P02 构图基础 [BV17x411w7KC].mp4"
+        );
+        assert_eq!(
+            by_up_info.full_path,
+            out_dir
+                .join("影视飓风")
+                .join("摄影教程 - P02 构图基础 [BV17x411w7KC].mp4")
+        );
+        assert!(by_up_info.full_path.is_file());
+
+        server.abort();
     }
 }

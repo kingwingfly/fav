@@ -460,6 +460,7 @@ mod tests {
             id: 200,
             up_id: 50,
             from_up_feed: false,
+            is_owner: false,
         }])
         .await
         .unwrap();
@@ -562,11 +563,13 @@ mod tests {
                 id: 1,
                 up_id: 9,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 2,
                 up_id: 9,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -833,21 +836,25 @@ mod tests {
                 id: 3,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 4,
                 up_id: 101,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 6,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 8,
                 up_id: 300,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -1325,6 +1332,7 @@ mod tests {
             id: 200,
             up_id: 10,
             from_up_feed: false,
+            is_owner: false,
         }])
         .await
         .unwrap();
@@ -1338,16 +1346,19 @@ mod tests {
                 id: 200,
                 up_id: 10,
                 from_up_feed: true,
+                is_owner: false,
             },
             media_up::Model {
                 id: 201,
                 up_id: 10,
                 from_up_feed: true,
+                is_owner: false,
             },
             media_up::Model {
                 id: 202,
                 up_id: 10,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -1362,11 +1373,13 @@ mod tests {
                 id: 200,
                 up_id: 10,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 201,
                 up_id: 10,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -1375,8 +1388,8 @@ mod tests {
         feed_ids_after.sort_unstable();
         assert_eq!(feed_ids_after, vec![100, 200, 201, 202]);
 
-        // Verify Migration #4 down/up roundtrip cleanly drops and re-adds from_up_feed.
-        Migrator::down(db.conn(), Some(1)).await.unwrap();
+        // Verify Migration #4/#5 down/up roundtrip cleanly drops and re-adds columns.
+        Migrator::down(db.conn(), Some(2)).await.unwrap();
         Migrator::up(db.conn(), None).await.unwrap();
         db.check_integrity().await.unwrap();
         let mut feed_ids_roundtrip = db.get_up_feed_media_ids(10).await.unwrap();
@@ -1771,21 +1784,25 @@ mod tests {
                 id: 1,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 2,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 3,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 5,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -2043,16 +2060,19 @@ mod tests {
                 id: 4,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 6,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 7,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -2148,5 +2168,121 @@ mod tests {
             db.get_media(6).await.unwrap().state,
             MediaState::Downloading.as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn migration_5_backfills_single_up_owner_and_primary_ups_ranking() {
+        let mut opts = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        opts = opts.disable_statement_logging();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+
+        // Apply migrations #1..#4 to simulate a v1.4.0 database before Migration #5.
+        Migrator::up(&conn, Some(4)).await.unwrap();
+        for sql in [
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (10, 'SoloUP', 'Active', 1);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (20, 'GuestA', 'Inactive', 0);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (30, 'RealOwner', 'Inactive', 0);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (40, 'up_40', 'Inactive', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (100, 'BV1solo0000001', 'Solo', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (200, 'BV1coll0000002', 'Collab', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (300, 'BV1seas0000003', 'Season', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (100, 10, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 20, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 30, 0);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (300, 40, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (300, 30, 0);"#,
+        ] {
+            conn.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+                .await
+                .unwrap();
+        }
+
+        // Apply Migration #5.
+        Migrator::up(&conn, None).await.unwrap();
+        let db = Db { conn };
+        db.check_integrity().await.unwrap();
+
+        // Single-UP media 100 was backfilled to is_owner = 1; multi-UP medias 200/300 stayed 0.
+        let is_owner_100: i64 = db
+            .conn()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT is_owner FROM media_up WHERE id = 100 AND up_id = 10;",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(is_owner_100, 1);
+
+        let is_owner_200_20: i64 = db
+            .conn()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT is_owner FROM media_up WHERE id = 200 AND up_id = 20;",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(is_owner_200_20, 0);
+
+        // Before owner upgrade:
+        // - media 200: GuestA (from_up_feed=1) beats RealOwner (from_up_feed=0)
+        // - media 300: RealOwner (non-placeholder) beats synthetic `up_40` even though `up_40` has from_up_feed=1!
+        let before = db
+            .primary_ups_for_media_ids(&[100, 200, 300])
+            .await
+            .unwrap();
+        assert_eq!(before.get(&100), Some(&(10, "SoloUP".to_owned())));
+        assert_eq!(before.get(&200), Some(&(20, "GuestA".to_owned())));
+        assert_eq!(before.get(&300), Some(&(30, "RealOwner".to_owned())));
+
+        // Upgrade (200, 30) via `upsert_owner_media_ups` -> RealOwner (is_owner=1) beats GuestA!
+        // Also upgrade (100, 10) and verify `from_up_feed = 1` is preserved (NOT downgraded to 0)!
+        db.upsert_owner_media_ups([
+            media_up::Model {
+                id: 200,
+                up_id: 30,
+                from_up_feed: false,
+                is_owner: false, // enforced true by upsert_owner_media_ups
+            },
+            media_up::Model {
+                id: 200,
+                up_id: 30,
+                from_up_feed: false,
+                is_owner: true,
+            },
+            media_up::Model {
+                id: 100,
+                up_id: 10,
+                from_up_feed: false,
+                is_owner: true,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let after = db
+            .primary_ups_for_media_ids(&[100, 200, 300])
+            .await
+            .unwrap();
+        assert_eq!(after.get(&200), Some(&(30, "RealOwner".to_owned())));
+        assert_eq!(db.get_up_feed_media_ids(10).await.unwrap(), vec![100]);
+
+        // Migration #5 down/up roundtrip succeeds cleanly.
+        Migrator::down(db.conn(), Some(1)).await.unwrap();
+        Migrator::up(db.conn(), None).await.unwrap();
+        db.check_integrity().await.unwrap();
     }
 }

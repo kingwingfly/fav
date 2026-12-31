@@ -1,7 +1,9 @@
 use std::{
     fs::{File, OpenOptions},
+    io::Write as _,
     path::{Path, PathBuf},
     str::FromStr as _,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -9,9 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::AppError,
+    naming::FilenameStyle,
     state::{AudioFormat, VideoClarity, VideoCodec},
     table::ColorChoice,
 };
+
+static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const FAV_DIR_ENV: &str = "FAV_DIR";
 pub const FAV_META_DIR: &str = ".fav";
@@ -332,6 +337,7 @@ pub struct Config {
     pub audio_format: Option<String>,
     pub recheck: Option<bool>,
     pub tmp_dir: Option<PathBuf>,
+    pub filename_style: Option<String>,
 }
 
 impl Config {
@@ -416,6 +422,9 @@ impl Config {
         if overlay.tmp_dir.is_some() {
             self.tmp_dir = overlay.tmp_dir;
         }
+        if overlay.filename_style.is_some() {
+            self.filename_style = overlay.filename_style;
+        }
     }
 
     /// Resolve effective output directory relative to `workspace.root()` when relative.
@@ -485,6 +494,120 @@ impl Config {
             })
             .transpose()
     }
+
+    /// Parse configured `filename_style`, if set.
+    pub fn parsed_filename_style(&self) -> Result<Option<FilenameStyle>> {
+        self.filename_style
+            .as_deref()
+            .map(|s| {
+                FilenameStyle::from_str(s)
+                    .map_err(|msg| anyhow::Error::from(AppError::usage(anyhow!("{msg}"))))
+            })
+            .transpose()
+    }
+}
+
+/// Default [`FilenameStyle`] when neither global nor workspace config specifies `filename_style`.
+///
+/// Existing unconfigured workspaces stay on `Legacy` for backward compatibility, while standalone
+/// invocations outside any workspace (e.g. untracked `fav download`) default to `Readable`.
+pub const fn default_filename_style(in_workspace: bool) -> FilenameStyle {
+    if in_workspace {
+        FilenameStyle::Legacy
+    } else {
+        FilenameStyle::Readable
+    }
+}
+
+/// Atomically persist `filename_style` in a TOML config file using `toml_edit` so existing keys,
+/// formatting, and comments are preserved, enforcing `0600` permissions on Unix.
+pub fn write_workspace_filename_style(path: &Path, style: FilenameStyle) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create config directory '{}'", parent.display()))?;
+    if parent.file_name().is_some_and(|n| n == FAV_META_DIR) {
+        set_dir_permissions_private(parent)?;
+    }
+
+    let mut doc = if path.exists() {
+        let existing = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file '{}'", path.display()))?;
+        existing.parse::<toml_edit::DocumentMut>().map_err(|err| {
+            AppError::usage(anyhow::Error::new(err).context(format!(
+                "Failed to parse TOML config file '{}'",
+                path.display()
+            )))
+        })?
+    } else {
+        toml_edit::DocumentMut::new()
+    };
+
+    doc["filename_style"] = toml_edit::value(style.as_str());
+    let mut rendered = doc.to_string();
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+
+    let pid = std::process::id();
+    let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".config.toml.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> Result<()> {
+        let mut file = open_private_file(&tmp_path)?;
+        file.write_all(rendered.as_bytes()).with_context(|| {
+            format!("Failed to write temporary config '{}'", tmp_path.display())
+        })?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync temporary config '{}'", tmp_path.display()))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "Failed to atomically replace config '{}' from '{}'",
+                path.display(),
+                tmp_path.display()
+            )
+        })?;
+        set_file_permissions_private(path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Initialize `<workspace>/.fav/config.toml` with `filename_style` for a newly initialized
+/// workspace (or whenever `style_override` is explicitly supplied, e.g. `fav init --style`).
+///
+/// Returns `Ok(true)` if the workspace config file was written, or `Ok(false)` if left untouched
+/// (when `style_override` is `None` and either `.fav/config.toml` already exists or global config
+/// already sets `filename_style`).
+pub fn init_default_workspace_config(
+    workspace: &Workspace,
+    style_override: Option<FilenameStyle>,
+    global_path: Option<&Path>,
+) -> Result<bool> {
+    let config_path = workspace.config_path();
+    if let Some(style) = style_override {
+        write_workspace_filename_style(&config_path, style)?;
+        return Ok(true);
+    }
+    if config_path.exists() {
+        return Ok(false);
+    }
+    if let Some(gp) = global_path
+        && Config::load_file(gp)?
+            .and_then(|c| c.filename_style)
+            .is_some()
+    {
+        return Ok(false);
+    }
+    write_workspace_filename_style(&config_path, FilenameStyle::Readable)?;
+    Ok(true)
 }
 
 /// Parse human-readable rate limits such as `"5M"`, `"500K"`, `"2.5MB"`, or raw bytes/sec `"1048576"`.
@@ -970,5 +1093,126 @@ tmp_dir = "staging"
         assert_eq!(dir_mode, 0o700);
         assert_eq!(tmp_mode, 0o700);
         assert_eq!(db_mode, 0o600);
+    }
+
+    #[test]
+    fn filename_style_config_merge_validation_and_toml_edit_persistence() {
+        use crate::error::{ExitKind, classify_anyhow};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global.toml");
+        let local = tmp.path().join("local.toml");
+
+        std::fs::write(&global, "filename_style = \"by-up\"\n").unwrap();
+        std::fs::write(&local, "filename_style = \"readable\"\n").unwrap();
+
+        let merged = Config::load_from_paths(Some(&global), Some(&local)).unwrap();
+        assert_eq!(
+            merged.parsed_filename_style().unwrap(),
+            Some(FilenameStyle::Readable)
+        );
+        let global_only = Config::load_from_paths(Some(&global), None).unwrap();
+        assert_eq!(
+            global_only.parsed_filename_style().unwrap(),
+            Some(FilenameStyle::ByUp)
+        );
+
+        assert_eq!(default_filename_style(true), FilenameStyle::Legacy);
+        assert_eq!(default_filename_style(false), FilenameStyle::Readable);
+
+        let bad = Config {
+            filename_style: Some("bogus".to_owned()),
+            ..Default::default()
+        };
+        let err = bad.parsed_filename_style().unwrap_err();
+        assert_eq!(classify_anyhow(&err), ExitKind::Usage);
+
+        // `write_workspace_filename_style` preserves existing comments & keys via `toml_edit`.
+        let ws_cfg = tmp.path().join("ws/.fav/config.toml");
+        std::fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ws_cfg,
+            "# User workspace comment\njobs = 6 # inline comment\nclarity = \"1080p\"\n",
+        )
+        .unwrap();
+
+        write_workspace_filename_style(&ws_cfg, FilenameStyle::Readable).unwrap();
+        let content = std::fs::read_to_string(&ws_cfg).unwrap();
+        assert!(content.contains("# User workspace comment"));
+        assert!(content.contains("# inline comment"));
+        assert!(content.contains("jobs = 6"));
+        assert!(content.contains("filename_style = \"readable\""));
+
+        // Updating an existing `filename_style` replaces in-place without duplicating the key.
+        write_workspace_filename_style(&ws_cfg, FilenameStyle::ByUp).unwrap();
+        let updated = std::fs::read_to_string(&ws_cfg).unwrap();
+        assert_eq!(updated.matches("filename_style").count(), 1);
+        assert!(updated.contains("filename_style = \"by-up\""));
+        assert!(updated.contains("# User workspace comment"));
+        let loaded = Config::load_file(&ws_cfg).unwrap().unwrap();
+        assert_eq!(loaded.jobs, Some(6));
+        assert_eq!(
+            loaded.parsed_filename_style().unwrap(),
+            Some(FilenameStyle::ByUp)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&ws_cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // `init_default_workspace_config` behavior matrix:
+        // 1. Fresh workspace with no local/global config -> writes `readable`.
+        let ws_fresh = Workspace::new(tmp.path().join("ws_fresh"));
+        let missing_global = tmp.path().join("no_global.toml");
+        assert!(init_default_workspace_config(&ws_fresh, None, Some(&missing_global)).unwrap());
+        assert_eq!(
+            Config::load_file(&ws_fresh.config_path())
+                .unwrap()
+                .unwrap()
+                .parsed_filename_style()
+                .unwrap(),
+            Some(FilenameStyle::Readable)
+        );
+
+        // 2. Existing `.fav/config.toml` -> untouched when `style_override` is `None`.
+        let ws_existing_cfg = Workspace::new(tmp.path().join("ws_existing_cfg"));
+        std::fs::create_dir_all(ws_existing_cfg.fav_dir()).unwrap();
+        std::fs::write(ws_existing_cfg.config_path(), "jobs = 2\n").unwrap();
+        assert!(
+            !init_default_workspace_config(&ws_existing_cfg, None, Some(&missing_global)).unwrap()
+        );
+        assert_eq!(
+            Config::load_file(&ws_existing_cfg.config_path())
+                .unwrap()
+                .unwrap()
+                .filename_style,
+            None
+        );
+
+        // 3. Global config already sets `filename_style` -> fresh workspace does not shadow it.
+        let ws_global_set = Workspace::new(tmp.path().join("ws_global_set"));
+        assert!(!init_default_workspace_config(&ws_global_set, None, Some(&global)).unwrap());
+        assert!(!ws_global_set.config_path().exists());
+
+        // 4. Explicit `style_override` ALWAYS writes workspace config (even when global is set).
+        assert!(
+            init_default_workspace_config(
+                &ws_global_set,
+                Some(FilenameStyle::Legacy),
+                Some(&global)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            Config::load_file(&ws_global_set.config_path())
+                .unwrap()
+                .unwrap()
+                .parsed_filename_style()
+                .unwrap(),
+            Some(FilenameStyle::Legacy)
+        );
     }
 }

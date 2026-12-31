@@ -37,6 +37,7 @@ use crate::{
     context::{AppContext, RuntimeOptions},
     db::Db,
     error::{AppError, AppResult},
+    naming::FilenameStyle,
     state::{AudioFormat, VideoClarity, VideoCodec},
     table::{ColorChoice, OutputFormat, should_color, write_stdout_all, write_stdout_line},
     version::VERSION,
@@ -413,6 +414,12 @@ fn pull_flags(include_shared_scope: bool) -> Vec<Arg> {
             .long("recheck")
             .help("Recheck disk for missing/renamed Completed files and re-download missing ones")
             .action(ArgAction::SetTrue),
+        Arg::new("style")
+            .long("style")
+            .visible_alias("filename-style")
+            .value_name("STYLE")
+            .help("Output filename preset (legacy, readable, by-up)")
+            .value_parser(value_parser!(FilenameStyle)),
     ]);
     args
 }
@@ -475,7 +482,14 @@ pub fn build_command() -> Command {
                 .action(ArgAction::SetTrue),
         ])
         .subcommands([
-            Command::new("init").about("Initialize a fav workspace in the target directory"),
+            Command::new("init")
+                .about("Initialize a fav workspace in the target directory")
+                .args([Arg::new("style")
+                    .long("style")
+                    .visible_alias("filename-style")
+                    .value_name("STYLE")
+                    .help("Initial workspace filename preset to record in .fav/config.toml (default: readable)")
+                    .value_parser(value_parser!(FilenameStyle))]),
             Command::new("auth")
                 .about("Authenticate and manage Bilibili accounts")
                 .arg_required_else_help(true)
@@ -856,6 +870,12 @@ pub fn build_command() -> Command {
                         .long("ignore-errors")
                         .help("Exit 0 even if some downloads fail")
                         .action(ArgAction::SetTrue),
+                    Arg::new("style")
+                        .long("style")
+                        .visible_alias("filename-style")
+                        .value_name("STYLE")
+                        .help("Output filename preset (legacy, readable, by-up)")
+                        .value_parser(value_parser!(FilenameStyle)),
                 ]),
             Command::new("like")
                 .about("Like (or unlike) Bilibili medias by BVID/AID/URL, set, or stdin")
@@ -1162,6 +1182,7 @@ fn parse_pull_options(matches: &ArgMatches, include_targets: bool) -> AppResult<
         clarity: matches.get_one::<VideoClarity>("clarity").copied(),
         codec: matches.get_one::<VideoCodec>("codec").copied(),
         recheck: matches.get_flag("recheck"),
+        filename_style: matches.get_one::<FilenameStyle>("style").copied(),
         dry_run: matches.get_flag("dry-run"),
         ignore_errors: matches.get_flag("ignore-errors"),
     })
@@ -1198,6 +1219,7 @@ fn parse_download_options(matches: &ArgMatches) -> AppResult<DownloadOptions> {
         anonymous: matches.get_flag("anonymous"),
         dry_run: matches.get_flag("dry-run"),
         ignore_errors: matches.get_flag("ignore-errors"),
+        filename_style: matches.get_one::<FilenameStyle>("style").copied(),
     })
 }
 
@@ -1218,9 +1240,9 @@ fn sanitize_shell_fn_ident(bin_name: &str) -> String {
     out
 }
 
-const VALUE_TAKING_FLAGS_SH: &str = "-C|--dir|--color|--format|--state|--search|--sort|--limit|--type|--kind|--set|--up|--account|-j|--jobs|-o|--output|--limit-rate|--clarity|--quality|--codec|--audio-format|--page|--top|--target|--interval|--name|--bin|--bin-name|--file";
+const VALUE_TAKING_FLAGS_SH: &str = "-C|--dir|--color|--format|--state|--search|--sort|--limit|--type|--kind|--set|--up|--account|-j|--jobs|-o|--output|--limit-rate|--clarity|--quality|--codec|--audio-format|--page|--top|--target|--interval|--name|--bin|--bin-name|--file|--style|--filename-style";
 
-const VALUE_TAKING_FLAGS_FISH: &str = "-C --dir --color --format --state --search --sort --limit --type --kind --set --up --account -j --jobs -o --output --limit-rate --clarity --quality --codec --audio-format --page --top --target --interval --name --bin --bin-name --file";
+const VALUE_TAKING_FLAGS_FISH: &str = "-C --dir --color --format --state --search --sort --limit --type --kind --set --up --account -j --jobs -o --output --limit-rate --clarity --quality --codec --audio-format --page --top --target --interval --name --bin --bin-name --file --style --filename-style";
 
 fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String {
     let fn_ident = sanitize_shell_fn_ident(bin_name);
@@ -1631,7 +1653,8 @@ Register-ArgumentCompleter -Native -CommandName '__PS_BIN__' -ScriptBlock ({
         '-C', '--dir', '--color', '--format', '--state', '--search', '--sort', '--limit',
         '--type', '--kind', '--set', '--up', '--account', '-j', '--jobs', '-o', '--output',
         '--limit-rate', '--clarity', '--quality', '--codec', '--audio-format', '--page',
-        '--top', '--target', '--interval', '--name', '--bin', '--bin-name', '--file'
+        '--top', '--target', '--interval', '--name', '--bin', '--bin-name', '--file',
+        '--style', '--filename-style'
     )
 
     switch ($prev) {
@@ -2035,12 +2058,15 @@ async fn dispatch(cmd: &mut Command, matches: ArgMatches) -> AppResult<()> {
     init_tracing(&runtime);
 
     match matches.subcommand() {
-        Some(("init", _)) => {
-            let ctx = AppContext::open_read_write(runtime, true).await?;
+        Some(("init", sub)) => {
+            let init_style = sub.get_one::<FilenameStyle>("style").copied();
+            let ctx =
+                AppContext::open_read_write_with_init_style(runtime, true, init_style).await?;
             info!(
-                "Initialized fav workspace at '{}' (db: '{}').",
+                "Initialized fav workspace at '{}' (db: '{}', filename_style: {}).",
                 ctx.workspace.root().display(),
-                ctx.workspace.db_path().display()
+                ctx.workspace.db_path().display(),
+                ctx.effective_filename_style(None),
             );
             ctx.hint("Run `fav auth login` or `fav auth usecookies --stdin` to add an account.");
             Ok(())
@@ -3075,6 +3101,64 @@ mod tests {
             let err = resolve_subcommand_format(cfg_m, child_m)
                 .expect_err(&format!("expected conflict error for {args:?}"));
             assert_eq!(err.kind(), ExitKind::Usage);
+        }
+    }
+
+    #[test]
+    fn style_flag_parses_across_init_pull_sync_and_download_and_updates_completions() {
+        for (argv, expected) in [
+            (
+                vec!["fav", "init", "--style", "legacy"],
+                FilenameStyle::Legacy,
+            ),
+            (
+                vec!["fav", "init", "--filename-style", "by-up"],
+                FilenameStyle::ByUp,
+            ),
+            (
+                vec!["fav", "pull", "--style", "readable"],
+                FilenameStyle::Readable,
+            ),
+            (
+                vec!["fav", "pull", "--filename-style", "up-dir"],
+                FilenameStyle::ByUp,
+            ),
+            (vec!["fav", "sync", "--style", "by_up"], FilenameStyle::ByUp),
+            (
+                vec!["fav", "download", "--style", "readable", "BV17x411w7KC"],
+                FilenameStyle::Readable,
+            ),
+            (
+                vec!["fav", "dl", "--filename-style", "up_dir", "BV17x411w7KC"],
+                FilenameStyle::ByUp,
+            ),
+        ] {
+            let m = build_command().try_get_matches_from(argv.clone()).unwrap();
+            let (_, sub) = m.subcommand().unwrap();
+            assert_eq!(
+                sub.get_one::<FilenameStyle>("style").copied(),
+                Some(expected),
+                "argv={argv:?}"
+            );
+        }
+
+        // Dynamic completion scripts must list `--style` and `--filename-style` as value-taking flags.
+        let mut cmd = build_command();
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Zsh,
+            CompletionShell::Fish,
+            CompletionShell::PowerShell,
+        ] {
+            let script = generate_completion_script(&mut cmd, shell, "fav", false);
+            assert!(
+                script.contains("--style"),
+                "missing --style in {shell:?} completion"
+            );
+            assert!(
+                script.contains("--filename-style"),
+                "missing --filename-style in {shell:?} completion"
+            );
         }
     }
 }

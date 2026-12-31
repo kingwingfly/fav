@@ -1814,6 +1814,7 @@ async fn untracked_download_zero_db_writes_cookie_fallback_pages_skip_force_and_
     let out_p2 = tmp.path().join("out_p2");
     download_with_env(
         Some(&ro_db),
+        true,
         Config::default(),
         muxer.clone(),
         server.client_config(),
@@ -1866,6 +1867,7 @@ async fn untracked_download_zero_db_writes_cookie_fallback_pages_skip_force_and_
     // Case B: Skip-existing (force=false -> 0 new CDN hits) vs --force (force=true -> overwrites).
     download_with_env(
         Some(&ro_db),
+        true,
         Config::default(),
         muxer.clone(),
         server.client_config(),
@@ -1887,6 +1889,7 @@ async fn untracked_download_zero_db_writes_cookie_fallback_pages_skip_force_and_
 
     download_with_env(
         Some(&ro_db),
+        true,
         Config::default(),
         muxer.clone(),
         server.client_config(),
@@ -1911,6 +1914,7 @@ async fn untracked_download_zero_db_writes_cookie_fallback_pages_skip_force_and_
     let out_anon = tmp.path().join("out_anon");
     download_with_env(
         Some(&ro_db),
+        true,
         Config::default(),
         muxer.clone(),
         server.client_config(),
@@ -1951,6 +1955,7 @@ async fn untracked_download_zero_db_writes_cookie_fallback_pages_skip_force_and_
     let out_all = tmp.path().join("out_all");
     download_with_env(
         None,
+        false,
         Config::default(),
         muxer,
         server.client_config(),
@@ -2157,6 +2162,7 @@ async fn sound_only_and_audio_formats_dash_zero_video_hits_durl_and_comment_tag(
         let out_dir = tmp.path().join(format!("dash_{expected_ext}"));
         download_with_env(
             None,
+            false,
             Config::default(),
             muxer.clone(),
             server.client_config(),
@@ -2196,6 +2202,7 @@ async fn sound_only_and_audio_formats_dash_zero_video_hits_durl_and_comment_tag(
     let durl_out = tmp.path().join("durl_mp3");
     download_with_env(
         None,
+        false,
         Config::default(),
         muxer.clone(),
         server.client_config(),
@@ -3290,6 +3297,7 @@ async fn temp_staging_uses_configured_tmp_dir_and_download_dot_fav_tmp() {
     let expected_dl_tmp = dl_out.join(".fav-tmp");
     download_with_env(
         None,
+        false,
         Config::default(),
         Arc::new(dl_muxer.clone()),
         server.client_config(),
@@ -3929,21 +3937,25 @@ async fn pull_consistent_filters_and_safe_bulk_force() {
             id: 1,
             up_id: 100,
             from_up_feed: false,
+            is_owner: false,
         },
         fav_bili::entity::media_up::Model {
             id: 2,
             up_id: 200,
             from_up_feed: false,
+            is_owner: false,
         },
         fav_bili::entity::media_up::Model {
             id: 3,
             up_id: 100,
             from_up_feed: false,
+            is_owner: false,
         },
         fav_bili::entity::media_up::Model {
             id: 4,
             up_id: 100,
             from_up_feed: false,
+            is_owner: false,
         },
     ])
     .await

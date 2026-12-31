@@ -14,14 +14,15 @@ pub use crate::downloader::build_safe_filename;
 use crate::{
     api::{BiliApiError, BiliClient},
     context::AppContext,
-    db::{Db, PullFilter},
+    db::{Db, PullFilter, media_up::real_up_name},
     downloader::{
         PageTarget, StreamDownloadParams, download_and_mux_page, fetch_page_playurl,
         preview_extension, resolve_recorded_path,
     },
-    entity::{media, media_page},
+    entity::{media, media_page, media_up, up},
     error::{AppError, AppResult},
     id_parse::parse_media_ident,
+    naming::{FilenameContext, FilenameStyle, build_media_path},
     reconcile::{ReconcileReport, apply_reconciliation, reconcile_completed_medias},
     response::Page,
     state::{
@@ -49,6 +50,7 @@ pub struct PullOptions {
     pub clarity: Option<VideoClarity>,
     pub codec: Option<VideoCodec>,
     pub recheck: bool,
+    pub filename_style: Option<FilenameStyle>,
 }
 
 enum MediaOutcome {
@@ -81,6 +83,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
     let clarity = ctx.effective_clarity(opts.clarity);
     let codec = ctx.effective_codec(opts.codec);
     let limit_rate = ctx.effective_limit_rate(opts.limit_rate);
+    let filename_style = ctx.effective_filename_style(opts.filename_style);
 
     let should_recheck = should_run_recheck(ctx, &opts, &target_aids).await?;
     let recheck_scope = if should_recheck {
@@ -111,6 +114,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
             &output_dir,
             sound_only,
             audio_format,
+            filename_style,
             recheck_report.as_ref(),
         )
         .await;
@@ -184,6 +188,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         limit_rate,
         try_look: false,
         ephemeral_staging: false,
+        filename_style,
     });
     let global_cancel = CancellationToken::new();
 
@@ -639,6 +644,55 @@ async fn download_video_media(
         return MediaOutcome::Failed(msg);
     }
 
+    // Opportunistically heal UP ownership metadata from `/view` at zero extra API cost.
+    if info.owner.mid > 0
+        && let Some(owner_name) = real_up_name(info.owner.mid, &info.owner.name)
+    {
+        if let Err(e) = ctx
+            .db
+            .upsert_ups([up::Model {
+                up_id: info.owner.mid,
+                name: owner_name.to_owned(),
+                state: UpState::Inactive.to_string(),
+                sync_complete: false,
+                resume_page: None,
+            }])
+            .await
+        {
+            debug!(
+                media_id = media_row.id,
+                up_id = info.owner.mid,
+                "Failed opportunistically upserting owner UP during pull: {e:#}"
+            );
+        } else if let Err(e) = ctx
+            .db
+            .upsert_owner_media_ups([media_up::Model {
+                id: media_row.id,
+                up_id: info.owner.mid,
+                from_up_feed: false,
+                is_owner: true,
+            }])
+            .await
+        {
+            debug!(
+                media_id = media_row.id,
+                up_id = info.owner.mid,
+                "Failed opportunistically linking owner media_up during pull: {e:#}"
+            );
+        }
+    }
+
+    let owner_up: Option<(i64, String)> =
+        if let Some(owner_name) = real_up_name(info.owner.mid, &info.owner.name) {
+            Some((info.owner.mid, owner_name.to_owned()))
+        } else {
+            ctx.db
+                .primary_ups_for_media_ids(&[media_row.id])
+                .await
+                .ok()
+                .and_then(|mut map| map.remove(&media_row.id))
+        };
+
     let existing_pages: HashMap<i64, media_page::Model> = ctx
         .db
         .pages_for_media(media_row.id)
@@ -648,12 +702,25 @@ async fn download_video_media(
         .map(|p| (p.cid, p))
         .collect();
 
-    let only1p = info.pages.len() == 1;
+    let total_pages = info.pages.len();
+    let bv_id = if !info.bvid.trim().is_empty() {
+        info.bvid.as_str()
+    } else {
+        media_row.bv_id.as_str()
+    };
     let media_title = if !info.title.trim().is_empty() {
         info.title.as_str()
     } else {
         media_row.title.as_str()
     };
+    let up_name = owner_up
+        .as_ref()
+        .and_then(|(id, name)| real_up_name(*id, name));
+    let up_id = owner_up
+        .as_ref()
+        .map(|(id, _)| *id)
+        .filter(|&id| id > 0)
+        .or_else(|| (info.owner.mid > 0).then_some(info.owner.mid));
 
     let mp = if ctx.progress_enabled() {
         ctx.multi_progress.as_ref()
@@ -682,7 +749,7 @@ async fn download_video_media(
             let candidate_path = resolve_recorded_path(output_dir, rel_or_abs);
             if tokio::fs::metadata(&candidate_path)
                 .await
-                .is_ok_and(|m| m.len() > 0)
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
             {
                 debug!(
                     aid = media_row.id,
@@ -711,12 +778,14 @@ async fn download_video_media(
 
         let target = PageTarget {
             aid: media_row.id,
-            bv_id: &media_row.bv_id,
+            bv_id,
+            up_name,
+            up_id,
             title: media_title,
             cid,
             page,
+            total_pages,
             part: &part,
-            only_one_page: only1p,
         };
 
         let page_res = download_and_mux_page(
@@ -884,6 +953,7 @@ async fn query_pull_candidates(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pull_dry_run(
     ctx: &AppContext,
     opts: &PullOptions,
@@ -891,6 +961,7 @@ async fn run_pull_dry_run(
     output_dir: &Path,
     sound_only: bool,
     audio_format: AudioFormat,
+    filename_style: FilenameStyle,
     recheck_report: Option<&ReconcileReport>,
 ) -> AppResult<()> {
     let mut candidates = query_pull_candidates(ctx, opts, target_aids, None, opts.limit).await?;
@@ -917,24 +988,105 @@ async fn run_pull_dry_run(
         }
     }
 
+    let candidate_ids: Vec<i64> = candidates.iter().map(|m| m.id).collect();
+    let primary_ups = ctx.db.primary_ups_for_media_ids(&candidate_ids).await?;
+    let known_pages = ctx.db.pages_for_media_ids(&candidate_ids).await?;
+    let mut pages_by_media: HashMap<i64, Vec<media_page::Model>> = HashMap::new();
+    for p in known_pages {
+        pages_by_media.entry(p.media_id).or_default().push(p);
+    }
+    let missing_page_pairs: HashSet<(i64, i64)> = recheck_report
+        .map(|rep| {
+            rep.missing_pages
+                .iter()
+                .map(|mp| (mp.media_id, mp.cid))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let ext = preview_extension(sound_only, audio_format);
     eprintln!(
-        "[dry-run] Output directory: {} ({} tracked candidate(s))",
+        "[dry-run] Output directory: {} ({} tracked candidate(s), style={filename_style})",
         output_dir.display(),
         candidates.len()
     );
     for m in &candidates {
-        let preview = build_safe_filename(m.id, &m.title, 1, "", true, ext);
-        if !write_stdout_line(&format!(
-            "{}\t{}\t{}\t{}",
-            m.id,
-            m.bv_id,
-            m.state,
-            output_dir.join(preview).display()
-        ))
-        .map_err(AppError::runtime)?
+        let up_entry = primary_ups.get(&m.id);
+        let up_id = up_entry.map(|(id, _)| *id);
+        let up_name = up_entry.and_then(|(id, name)| real_up_name(*id, name));
+
+        if let Some(pages) = pages_by_media.get(&m.id)
+            && !pages.is_empty()
         {
-            return Ok(());
+            let total_pages = pages.len();
+            let pending_or_missing: Vec<&media_page::Model> = pages
+                .iter()
+                .filter(|p| {
+                    opts.force
+                        || p.state != MediaPageState::Completed.as_str()
+                        || missing_page_pairs.contains(&(m.id, p.cid))
+                })
+                .collect();
+            let preview_pages: Vec<&media_page::Model> = if pending_or_missing.is_empty() {
+                vec![&pages[0]]
+            } else {
+                pending_or_missing
+            };
+            for p in preview_pages {
+                let rendered = build_media_path(
+                    filename_style,
+                    &FilenameContext {
+                        aid: m.id,
+                        bv_id: &m.bv_id,
+                        up_name,
+                        up_id,
+                        title: &m.title,
+                        cid: Some(p.cid),
+                        page: i64::from(p.page),
+                        total_pages,
+                        part: &p.part,
+                        ext,
+                    },
+                );
+                if !write_stdout_line(&format!(
+                    "{}\t{}\t{}\t{}",
+                    m.id,
+                    m.bv_id,
+                    m.state,
+                    output_dir.join(&rendered.rel_path).display()
+                ))
+                .map_err(AppError::runtime)?
+                {
+                    return Ok(());
+                }
+            }
+        } else {
+            let rendered = build_media_path(
+                filename_style,
+                &FilenameContext {
+                    aid: m.id,
+                    bv_id: &m.bv_id,
+                    up_name,
+                    up_id,
+                    title: &m.title,
+                    cid: None,
+                    page: 1,
+                    total_pages: 1,
+                    part: "",
+                    ext,
+                },
+            );
+            if !write_stdout_line(&format!(
+                "{}\t{}\t{}\t{}",
+                m.id,
+                m.bv_id,
+                m.state,
+                output_dir.join(&rendered.rel_path).display()
+            ))
+            .map_err(AppError::runtime)?
+            {
+                return Ok(());
+            }
         }
     }
     Ok(())
@@ -1463,16 +1615,19 @@ mod tests {
                     id: 1,
                     up_id: 100,
                     from_up_feed: false,
+                    is_owner: false,
                 },
                 crate::entity::media_up::Model {
                     id: 2,
                     up_id: 200,
                     from_up_feed: false,
+                    is_owner: false,
                 },
                 crate::entity::media_up::Model {
                     id: 3,
                     up_id: 100,
                     from_up_feed: false,
+                    is_owner: false,
                 },
             ])
             .await
@@ -1984,5 +2139,177 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pull_with_readable_and_by_up_styles_persists_owner_and_formatted_local_path() {
+        let (addr, server_handle) = start_pull_mock_server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=sess_valid; bili_jct=csrf".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 10,
+            name: "Set10".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 10,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+        // Deliberately seed media 170001 with ZERO `media_up` rows to verify opportunistic healing!
+        db.upsert_medias([media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "Mock Title".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Pending.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            mock_client_config(addr),
+        );
+
+        // 1. Pull with `--style by-up`: saves `<UP>/<title> [BV...].mp4` and opportunistically
+        //    heals `up` + `media_up` (`is_owner = true`) from `/view` `info.owner`!
+        pull(
+            &ctx,
+            PullOptions {
+                output_dir: Some(out_dir.clone()),
+                filename_style: Some(FilenameStyle::ByUp),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let pages = ctx.db.pages_for_media(170_001).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].local_path.as_deref(),
+            Some("Up/Video170001 [BV17x411w7KC].mp4")
+        );
+        assert!(
+            out_dir
+                .join("Up")
+                .join("Video170001 [BV17x411w7KC].mp4")
+                .is_file()
+        );
+        let primary_ups = ctx.db.primary_ups_for_media_ids(&[170_001]).await.unwrap();
+        assert_eq!(primary_ups.get(&170_001), Some(&(99, "Up".to_owned())));
+
+        // 2. Dry-run with `--force --style readable` succeeds completely offline using healed DB UP.
+        pull(
+            &ctx,
+            PullOptions {
+                output_dir: Some(out_dir),
+                force: true,
+                dry_run: true,
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn placeholder_up_name_is_omitted_instead_of_leaking_into_filenames_or_by_up_dirs() {
+        // Seed a season media whose ONLY UP row is synthetic `up_40`.
+        let (_tmp, ctx) = make_ctx().await;
+        ctx.db
+            .upsert_ups([up::Model {
+                up_id: 40,
+                name: "up_40".to_owned(),
+                state: UpState::Inactive.to_string(),
+                sync_complete: false,
+                resume_page: None,
+            }])
+            .await
+            .unwrap();
+        ctx.db
+            .upsert_medias([media::Model {
+                id: 170_001,
+                bv_id: "BV17x411w7KC".to_owned(),
+                title: "Season Episode".to_owned(),
+                r#type: MediaType::Video.to_string(),
+                state: MediaState::Pending.to_string(),
+                retry_count: 0,
+                last_error: None,
+                updated_at: None,
+            }])
+            .await
+            .unwrap();
+        ctx.db
+            .upsert_media_ups([media_up::Model {
+                id: 170_001,
+                up_id: 40,
+                from_up_feed: false,
+                is_owner: false,
+            }])
+            .await
+            .unwrap();
+
+        let primary = ctx.db.primary_ups_for_media_ids(&[170_001]).await.unwrap();
+        let (up_id, raw_name) = primary.get(&170_001).unwrap();
+        assert_eq!(*up_id, 40);
+        assert_eq!(raw_name, "up_40");
+        assert_eq!(real_up_name(*up_id, raw_name), None);
+
+        let filename_ctx = FilenameContext {
+            aid: 170_001,
+            bv_id: "BV17x411w7KC",
+            up_name: real_up_name(*up_id, raw_name),
+            up_id: Some(*up_id),
+            title: "Season Episode",
+            cid: None,
+            page: 1,
+            total_pages: 1,
+            part: "",
+            ext: "mp4",
+        };
+        let readable = build_media_path(FilenameStyle::Readable, &filename_ctx);
+        assert_eq!(readable.db_local_path, "Season Episode [BV17x411w7KC].mp4");
+        let by_up = build_media_path(FilenameStyle::ByUp, &filename_ctx);
+        assert_eq!(by_up.db_local_path, "Season Episode [BV17x411w7KC].mp4");
+        assert!(!by_up.has_subdirs);
     }
 }

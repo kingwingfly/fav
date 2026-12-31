@@ -9,7 +9,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::{
-    config::{Config, Workspace, global_config_path},
+    config::{Config, Workspace, default_filename_style, global_config_path},
     context::{DEFAULT_API_CONCURRENCY, DEFAULT_JOBS, RuntimeOptions},
     error::{AppError, AppResult},
     state::{AudioFormat, VideoClarity},
@@ -174,6 +174,17 @@ pub fn build_config_show_report(
                     .unwrap_or_else(|| "(.fav/tmp)".to_owned())
             },
             |p| resolve_path_value(p, workspace),
+        ),
+        pick_entry(
+            "filename_style",
+            ws_cfg.filename_style.as_ref(),
+            global_cfg.filename_style.as_ref(),
+            || {
+                default_filename_style(workspace.is_some())
+                    .as_str()
+                    .to_owned()
+            },
+            Clone::clone,
         ),
         pick_entry(
             "jobs",
@@ -496,7 +507,7 @@ no_progress = true
         let report = build_config_show_report(Some(&global_path), Some(&ws)).unwrap();
         assert!(report.global_config_exists);
         assert!(report.workspace_config_exists);
-        assert_eq!(report.entries.len(), 14);
+        assert_eq!(report.entries.len(), 15);
 
         let by_key = |k: &str| -> &ConfigEntry {
             report
@@ -550,7 +561,7 @@ no_progress = true
         let defaults = build_config_show_report(Some(&missing_global), Some(&empty_ws)).unwrap();
         assert!(!defaults.global_config_exists);
         assert!(!defaults.workspace_config_exists);
-        assert_eq!(defaults.entries.len(), 14);
+        assert_eq!(defaults.entries.len(), 15);
         for entry in &defaults.entries {
             assert_eq!(
                 entry.source,
@@ -583,6 +594,7 @@ no_progress = true
         assert_eq!(def_by_key("no_progress").value, "false");
         assert_eq!(def_by_key("color").value, "auto");
         assert_eq!(def_by_key("ffmpeg_path").value, "ffmpeg");
+        assert_eq!(def_by_key("filename_style").value, "legacy");
     }
 
     #[test]
@@ -611,7 +623,7 @@ no_progress = true
         assert_eq!(parsed["global_config_exists"], true);
         assert_eq!(parsed["workspace_config_exists"], true);
         let entries = parsed["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 14);
+        assert_eq!(entries.len(), 15);
         let jobs_obj = entries.iter().find(|e| e["key"] == "jobs").unwrap();
         assert_eq!(jobs_obj["value"], "5");
         assert_eq!(jobs_obj["source"], "global");
@@ -621,14 +633,14 @@ no_progress = true
 
         let jsonl_out =
             render_config_show(&report, OutputFormat::Jsonl, plain_table_opts()).unwrap();
-        assert_eq!(jsonl_out.lines().count(), 14);
+        assert_eq!(jsonl_out.lines().count(), 15);
 
         let tsv_out = render_config_show(&report, OutputFormat::Tsv, plain_table_opts()).unwrap();
         assert!(tsv_out.starts_with("key\tvalue\tsource\n"));
         assert!(tsv_out.contains("jobs\t5\tglobal"));
 
         let ids_out = render_config_show(&report, OutputFormat::Ids, plain_table_opts()).unwrap();
-        assert_eq!(ids_out.lines().count(), 14);
+        assert_eq!(ids_out.lines().count(), 15);
         assert!(ids_out.lines().any(|l| l == "output_dir"));
         assert!(ids_out.lines().any(|l| l == "ffmpeg_path"));
 
@@ -665,13 +677,15 @@ no_progress = true
         assert!(report.workspace.is_none());
         assert!(report.workspace_config_path.is_none());
         assert!(!report.workspace_config_exists);
-        assert_eq!(report.entries.len(), 14);
+        assert_eq!(report.entries.len(), 15);
 
         let by_key = |k: &str| report.entries.iter().find(|e| e.key == k).unwrap();
         assert_eq!(by_key("output_dir").value, "(workspace root)");
         assert_eq!(by_key("output_dir").source, ConfigSource::Default);
         assert_eq!(by_key("tmp_dir").value, "(.fav/tmp)");
         assert_eq!(by_key("tmp_dir").source, ConfigSource::Default);
+        assert_eq!(by_key("filename_style").value, "readable");
+        assert_eq!(by_key("filename_style").source, ConfigSource::Default);
         assert_eq!(by_key("jobs").value, "7");
         assert_eq!(by_key("jobs").source, ConfigSource::Global);
         assert_eq!(by_key("clarity").value, "4k");

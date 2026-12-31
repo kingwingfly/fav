@@ -11,6 +11,7 @@ pub mod error;
 pub mod id_parse;
 pub mod migration;
 pub mod muxer;
+pub mod naming;
 pub mod payload;
 pub mod picker;
 pub mod reconcile;
