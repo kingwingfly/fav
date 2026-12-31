@@ -1,14 +1,22 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::OpenOptions,
     io::Write as _,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, anyhow};
 use console::Term;
 use futures::StreamExt as _;
+use sea_orm::{
+    ColumnTrait as _, Condition, EntityTrait as _, IntoActiveModel as _, QueryFilter as _,
+    TransactionTrait as _,
+    sea_query::{Expr, OnConflict},
+};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -18,19 +26,21 @@ use crate::{
     api::{BiliApiError, BiliClient},
     config::write_workspace_filename_style,
     context::AppContext,
-    db::{MediaFilter, media_up::real_up_name},
-    downloader::{file_size_and_inode, parse_comment_tag, resolve_recorded_path},
+    db::{Db, MediaFilter, PrimaryUp, media_up::real_up_name},
+    downloader::{
+        file_size_and_inode, metadata_size_and_inode, parse_comment_tag, try_resolve_recorded_path,
+    },
     entity::{media, media_page, media_up, up},
     error::{AppError, AppResult},
     muxer::Muxer,
     naming::{FilenameContext, FilenameStyle, build_media_path, build_media_path_with_suffix},
     reconcile::{
-        PageMatchResult, ReconcileOptions, ReconcileReport, evaluate_page_marker,
+        AmbiguityReason, PageMatchResult, ReconcileOptions, ReconcileReport, evaluate_page_marker,
         extract_canonical_page_and_part, reconcile_completed_medias_with_options,
         relative_local_path,
     },
     response::{MediaInfoData, Page},
-    state::{AccountState, MediaPageState, SetState, UpState},
+    state::{AccountState, MediaPageState, MediaState, SetState, UpState},
     table::{
         OutputFormat, TableOptions, render_ids, render_jsonl, render_table, render_tsv,
         write_stdout_line,
@@ -137,6 +147,7 @@ pub enum RenameItemStatus {
     SkippedConflict,
     SkippedAmbiguous,
     SkippedLegacyAmbiguous,
+    SkippedUnverified,
     Failed,
 }
 
@@ -151,6 +162,7 @@ impl RenameItemStatus {
             Self::SkippedConflict => "skipped_conflict",
             Self::SkippedAmbiguous => "skipped_ambiguous",
             Self::SkippedLegacyAmbiguous => "skipped_legacy_ambiguous",
+            Self::SkippedUnverified => "skipped_unverified",
             Self::Failed => "failed",
         }
     }
@@ -162,6 +174,7 @@ impl RenameItemStatus {
                 | Self::SkippedConflict
                 | Self::SkippedAmbiguous
                 | Self::SkippedLegacyAmbiguous
+                | Self::SkippedUnverified
                 | Self::Failed
         )
     }
@@ -197,6 +210,7 @@ pub struct RenameReport {
     pub skipped_conflict: usize,
     pub skipped_ambiguous: usize,
     pub skipped_legacy_ambiguous: usize,
+    pub skipped_unverified: usize,
     pub failed: usize,
     pub fetch_errors: usize,
     pub pruned_dirs: usize,
@@ -228,6 +242,7 @@ impl RenameReport {
             skipped_conflict: 0,
             skipped_ambiguous: 0,
             skipped_legacy_ambiguous: 0,
+            skipped_unverified: 0,
             failed: 0,
             fetch_errors,
             pruned_dirs,
@@ -244,6 +259,7 @@ impl RenameReport {
                 RenameItemStatus::SkippedConflict => rep.skipped_conflict += 1,
                 RenameItemStatus::SkippedAmbiguous => rep.skipped_ambiguous += 1,
                 RenameItemStatus::SkippedLegacyAmbiguous => rep.skipped_legacy_ambiguous += 1,
+                RenameItemStatus::SkippedUnverified => rep.skipped_unverified += 1,
                 RenameItemStatus::Failed => rep.failed += 1,
             }
         }
@@ -255,13 +271,36 @@ impl RenameReport {
     }
 }
 
+/// Transactional per-media backfill specification for 0-page legacy medias verified against `/view`
+/// so sibling pages (matched on disk OR missing/`Pending`) are persisted atomically in the same
+/// SQLite transaction and never silently orphaned (F19).
+#[derive(Debug, Clone)]
+struct BackfillPageSeed {
+    cid: i64,
+    page: i32,
+    part: String,
+    /// `Some((rel_path, size, inode))` when matched to an on-disk file; `None` when unmatched (`Pending`).
+    matched_pre_move: Option<(String, Option<i64>, Option<i64>)>,
+}
+
+#[derive(Debug, Clone)]
+struct BackfillMediaPlan {
+    pages: Vec<BackfillPageSeed>,
+    has_unmatched_pages: bool,
+}
+
 /// Internal DB persistence target for a single rename unit.
 #[derive(Debug, Clone)]
 enum DbUpdateTarget {
     /// Existing tracked `media_page` row -> update `local_path`, `file_size`, `file_inode`.
     TrackedPage { cid: i64 },
-    /// 0-page legacy media verified 1-to-1 against `/view` `info.pages` -> backfill `media_page`.
-    BackfillLegacyPage { cid: i64, page: i32, part: String },
+    /// 0-page legacy media verified 1-to-1 against `/view` `info.pages` -> transactional `media_page` backfill.
+    BackfillLegacyPage {
+        cid: i64,
+        page: i32,
+        part: String,
+        plan: Arc<BackfillMediaPlan>,
+    },
     /// Offline 0-page legacy media without `cid` -> disk rename only (reconcile still tracks via ID).
     LegacyOfflineOnly,
 }
@@ -365,7 +404,7 @@ pub(crate) fn detect_case_insensitive_fs(output_dir: &Path, dry_run: bool) -> bo
             }
             let orig = entry.path();
             let alt = output_dir.join(&flipped);
-            if same_file_identity(&orig, &alt) {
+            if is_same_directory_entry(&orig, &alt) {
                 return true;
             }
             #[cfg(unix)]
@@ -403,7 +442,7 @@ fn flip_ascii_case(s: &str) -> String {
 }
 
 /// Returns `true` when `a` and `b` both exist and refer to the exact same filesystem inode
-/// `(st_dev, st_ino)` on Unix (detects both case-insensitive aliases and macOS NFD/NFC aliases).
+/// `(st_dev, st_ino)` on Unix (used internally by case-probe and same-directory-entry checks).
 fn same_file_identity(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -420,6 +459,62 @@ fn same_file_identity(a: &Path, b: &Path) -> bool {
         };
         ca == cb
     }
+}
+
+/// Returns `true` ONLY when `a` and `b` are alternate spellings of the **same single directory
+/// entry** (same parent directory, same inode, and NOT two distinct filenames co-existing in
+/// `read_dir(parent)`). Distinct Unix hardlinks (`a.mp4` and `b.mp4`) both appear in
+/// `read_dir(parent)` and therefore return `false` (F29).
+fn is_same_directory_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.parent() != b.parent() {
+        return false;
+    }
+    if !same_file_identity(a, b) {
+        return false;
+    }
+    let (Some(parent), Some(name_a), Some(name_b)) = (
+        a.parent().filter(|p| !p.as_os_str().is_empty()),
+        a.file_name(),
+        b.file_name(),
+    ) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let mut saw_a = false;
+    let mut saw_b = false;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        if fname == name_a {
+            saw_a = true;
+        }
+        if fname == name_b {
+            saw_b = true;
+        }
+        if saw_a && saw_b {
+            return false;
+        }
+    }
+    saw_a ^ saw_b
+}
+
+/// Classify whether `(src, dst)` is a case-folding or Unicode-normalization-only rename of the
+/// same directory entry, never misclassifying two distinct Unix hardlinks as case-only (F29).
+fn is_case_or_norm_only_rename(src: &Path, dst: &Path, case_insensitive: bool) -> bool {
+    if src == dst {
+        return false;
+    }
+    if case_insensitive && norm_path_key(src, true) == norm_path_key(dst, true) {
+        if same_file_identity(src, dst) && src.parent() == dst.parent() {
+            return is_same_directory_entry(src, dst);
+        }
+        return true;
+    }
+    is_same_directory_entry(src, dst)
 }
 
 fn norm_path_key(path: &Path, case_insensitive: bool) -> String {
@@ -459,6 +554,8 @@ fn proper_ancestors_inside(output_dir: &Path, dst: &Path) -> Vec<PathBuf> {
     out
 }
 
+const MAX_STAGE_COLLISION_RETRIES: usize = 128;
+
 fn make_stage_temp_path(
     src: &Path,
     reserved: &mut HashSet<String>,
@@ -474,7 +571,7 @@ fn make_stage_temp_path(
         .filter(|s| !s.is_empty())
         .unwrap_or("mp4");
     let pid = std::process::id();
-    loop {
+    for _ in 0..MAX_STAGE_COLLISION_RETRIES * 16 {
         let seq = RENAME_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cand = parent.join(format!(".fav-ren-{pid}-{seq}.{ext}"));
         let key = norm_path_key(&cand, case_insensitive);
@@ -483,6 +580,10 @@ fn make_stage_temp_path(
             return cand;
         }
     }
+    let seq = RENAME_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let fallback = parent.join(format!(".fav-ren-{pid}-{seq}.{ext}"));
+    reserved.insert(norm_path_key(&fallback, case_insensitive));
+    fallback
 }
 
 fn compute_target_paths(
@@ -573,7 +674,6 @@ fn build_rename_plan_with_case_sensitivity(
 
     for (idx, cand) in candidates.iter_mut().enumerate() {
         let src_key = norm_path_key(&cand.src_full, case_insensitive);
-        let dst_key = norm_path_key(&cand.dst_full, case_insensitive);
 
         if cand.src_full == cand.dst_full {
             occupied_static.insert(src_key);
@@ -587,8 +687,8 @@ fn build_rename_plan_with_case_sensitivity(
             continue;
         }
 
-        // Case-only or normalization-only rename (same normalized key OR same Unix inode).
-        if src_key == dst_key || same_file_identity(&cand.src_full, &cand.dst_full) {
+        // Case-only or normalization-only rename (same directory entry, NOT distinct hardlinks!).
+        if is_case_or_norm_only_rename(&cand.src_full, &cand.dst_full, case_insensitive) {
             cand.is_case_only = true;
         }
         active_movers.push(idx);
@@ -746,15 +846,13 @@ fn build_rename_plan_with_case_sensitivity(
                                 case_insensitive,
                             ) {
                                 let new_key = norm_path_key(&new_dst, case_insensitive);
-                                let src_key =
-                                    norm_path_key(&candidates[idx].src_full, case_insensitive);
                                 candidates[idx].dst_full = new_dst;
                                 candidates[idx].dst_db_local_path = new_db_path;
-                                candidates[idx].is_case_only = src_key == new_key
-                                    || same_file_identity(
-                                        &candidates[idx].src_full,
-                                        &candidates[idx].dst_full,
-                                    );
+                                candidates[idx].is_case_only = is_case_or_norm_only_rename(
+                                    &candidates[idx].src_full,
+                                    &candidates[idx].dst_full,
+                                    case_insensitive,
+                                );
                                 claimed_dst_keys.insert(new_key);
                                 changed = true;
                             } else {
@@ -799,15 +897,13 @@ fn build_rename_plan_with_case_sensitivity(
                             case_insensitive,
                         ) {
                             let new_key = norm_path_key(&new_dst, case_insensitive);
-                            let src_key =
-                                norm_path_key(&candidates[idx].src_full, case_insensitive);
                             candidates[idx].dst_full = new_dst;
                             candidates[idx].dst_db_local_path = new_db_path;
-                            candidates[idx].is_case_only = src_key == new_key
-                                || same_file_identity(
-                                    &candidates[idx].src_full,
-                                    &candidates[idx].dst_full,
-                                );
+                            candidates[idx].is_case_only = is_case_or_norm_only_rename(
+                                &candidates[idx].src_full,
+                                &candidates[idx].dst_full,
+                                case_insensitive,
+                            );
                             claimed_dst_keys.insert(new_key);
                             changed = true;
                         } else {
@@ -890,100 +986,140 @@ fn build_rename_plan_with_case_sensitivity(
             ]);
         }
 
-        // 2. Iteratively drain leaf-destination chains, breaking pure cycles with 2-phase staging.
-        while !active_set.is_empty() {
-            let active_src_keys: HashMap<String, usize> = active_set
-                .iter()
-                .map(|&idx| {
-                    (
-                        norm_path_key(&candidates[idx].src_full, case_insensitive),
-                        idx,
-                    )
-                })
-                .collect();
+        // 2. Group remaining active movers into weakly connected dependency components so that
+        //    dependency chains (`B -> C`, then `A -> B`) and cycles each form ONE ordered unit
+        //    where any disk or DB failure immediately aborts all downstream dependent moves (F6).
+        let active_src_keys: HashMap<String, usize> = active_set
+            .iter()
+            .map(|&idx| {
+                (
+                    norm_path_key(&candidates[idx].src_full, case_insensitive),
+                    idx,
+                )
+            })
+            .collect();
 
-            // A mover `idx` is blocked if its `dst_full` OR any proper ancestor dir of `dst_full`
-            // is currently occupied by another active mover's `src_full`.
-            let blocker_of = |idx: usize| -> Option<usize> {
-                let dk = norm_path_key(&candidates[idx].dst_full, case_insensitive);
-                if let Some(&b) = active_src_keys.get(&dk)
+        // Directed dependency: `idx` is blocked by every mover in `blockers_map[idx]` whose
+        // `src_full` occupies `idx`'s `dst_full` or a proper ancestor directory of `dst_full`.
+        let mut blockers_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut undir_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &idx in &active_set {
+            let mut blockers: Vec<usize> = Vec::new();
+            let dk = norm_path_key(&candidates[idx].dst_full, case_insensitive);
+            if let Some(&b) = active_src_keys.get(&dk)
+                && b != idx
+            {
+                blockers.push(b);
+            }
+            for anc in proper_ancestors_inside(output_dir, &candidates[idx].dst_full) {
+                let ak = norm_path_key(&anc, case_insensitive);
+                if let Some(&b) = active_src_keys.get(&ak)
                     && b != idx
+                    && !blockers.contains(&b)
                 {
-                    return Some(b);
+                    blockers.push(b);
                 }
-                for anc in proper_ancestors_inside(output_dir, &candidates[idx].dst_full) {
-                    let ak = norm_path_key(&anc, case_insensitive);
-                    if let Some(&b) = active_src_keys.get(&ak)
-                        && b != idx
-                    {
-                        return Some(b);
-                    }
-                }
-                None
-            };
+            }
+            for &b in &blockers {
+                undir_adj.entry(idx).or_default().push(b);
+                undir_adj.entry(b).or_default().push(idx);
+            }
+            blockers_map.insert(idx, blockers);
+        }
 
-            let free_leaves: Vec<usize> = active_set
-                .iter()
-                .copied()
-                .filter(|&idx| blocker_of(idx).is_none())
-                .collect();
-
-            if !free_leaves.is_empty() {
-                for idx in free_leaves {
-                    active_set.remove(&idx);
-                    units.push(vec![PlanStep::Direct(idx)]);
-                }
+        let mut visited_comp: HashSet<usize> = HashSet::new();
+        let ordered_active: Vec<usize> = active_set.iter().copied().collect();
+        for seed in ordered_active {
+            if !visited_comp.insert(seed) {
                 continue;
             }
-
-            // Every remaining mover is blocked -> walk blocker links to find an actual cycle!
-            let start = *active_set.iter().next().unwrap();
-            let mut visited_order: Vec<usize> = Vec::new();
-            let mut visited_pos: HashMap<usize, usize> = HashMap::new();
-            let mut cur = start;
-            let cycle_nodes: Vec<usize> = loop {
-                if let Some(&pos) = visited_pos.get(&cur) {
-                    break visited_order[pos..].to_vec();
+            let mut comp: BTreeSet<usize> = BTreeSet::new();
+            let mut queue: VecDeque<usize> = VecDeque::new();
+            comp.insert(seed);
+            queue.push_back(seed);
+            while let Some(node) = queue.pop_front() {
+                if let Some(neighbors) = undir_adj.get(&node) {
+                    for &nbr in neighbors {
+                        if visited_comp.insert(nbr) {
+                            comp.insert(nbr);
+                            queue.push_back(nbr);
+                        }
+                    }
                 }
-                visited_pos.insert(cur, visited_order.len());
-                visited_order.push(cur);
-                match blocker_of(cur) {
-                    Some(next) => cur = next,
-                    None => break vec![cur],
-                }
-            };
-
-            // Break the cycle as ONE atomic unit:
-            // - Stage `cycle_nodes[0]` to a sibling temp path preserving extension
-            // - Execute remaining cycle members in reverse blocker order (each now unblocked!)
-            // - Finalize `cycle_nodes[0]` from temp path to its final destination
-            let breaker = cycle_nodes[0];
-            let temp_path = make_stage_temp_path(
-                &candidates[breaker].src_full,
-                &mut reserved_temps,
-                case_insensitive,
-            );
-            two_phase_indices.insert(breaker);
-
-            let mut cycle_unit = Vec::with_capacity(cycle_nodes.len() + 1);
-            cycle_unit.push(PlanStep::StageToTemp {
-                idx: breaker,
-                temp_path: temp_path.clone(),
-            });
-            active_set.remove(&breaker);
-
-            // In `cycle_nodes = [c0, c1, ..., c_{k-1}]`, `c_i` is blocked by `c_{i+1}`, and
-            // `c_{k-1}` is blocked by `c0` (the breaker!). Now that `c0` is staged, `c_{k-1}` is
-            // free first, then `c_{k-2}`, ..., down to `c1`!
-            for &node in cycle_nodes[1..].iter().rev() {
-                active_set.remove(&node);
-                cycle_unit.push(PlanStep::Direct(node));
             }
-            cycle_unit.push(PlanStep::FinalizeFromTemp {
-                idx: breaker,
-                temp_path,
-            });
-            units.push(cycle_unit);
+
+            let mut comp_unit: Vec<PlanStep> = Vec::new();
+            while !comp.is_empty() {
+                let blocker_in_comp = |idx: usize, rem: &BTreeSet<usize>| -> Option<usize> {
+                    blockers_map
+                        .get(&idx)
+                        .and_then(|bs| bs.iter().copied().find(|b| rem.contains(b)))
+                };
+
+                let free_leaves: Vec<usize> = comp
+                    .iter()
+                    .copied()
+                    .filter(|&idx| blocker_in_comp(idx, &comp).is_none())
+                    .collect();
+
+                if !free_leaves.is_empty() {
+                    for idx in free_leaves {
+                        comp.remove(&idx);
+                        active_set.remove(&idx);
+                        comp_unit.push(PlanStep::Direct(idx));
+                    }
+                    continue;
+                }
+
+                // Every remaining mover in this component is blocked -> walk blocker links to find a cycle!
+                let start = *comp.iter().next().unwrap();
+                let mut visited_order: Vec<usize> = Vec::new();
+                let mut visited_pos: HashMap<usize, usize> = HashMap::new();
+                let mut cur = start;
+                let cycle_nodes: Vec<usize> = loop {
+                    if let Some(&pos) = visited_pos.get(&cur) {
+                        break visited_order[pos..].to_vec();
+                    }
+                    visited_pos.insert(cur, visited_order.len());
+                    visited_order.push(cur);
+                    match blocker_in_comp(cur, &comp) {
+                        Some(next) => cur = next,
+                        None => break vec![cur],
+                    }
+                };
+
+                let breaker = cycle_nodes[0];
+                let temp_path = make_stage_temp_path(
+                    &candidates[breaker].src_full,
+                    &mut reserved_temps,
+                    case_insensitive,
+                );
+                two_phase_indices.insert(breaker);
+
+                comp_unit.push(PlanStep::StageToTemp {
+                    idx: breaker,
+                    temp_path: temp_path.clone(),
+                });
+                comp.remove(&breaker);
+                active_set.remove(&breaker);
+
+                // In `cycle_nodes = [c0, c1, ..., c_{k-1}]`, `c_i` is blocked by `c_{i+1}`, and
+                // `c_{k-1}` is blocked by `c0` (the breaker!). Now that `c0` is staged, `c_{k-1}`
+                // is free first, then `c_{k-2}`, ..., down to `c1`!
+                for &node in cycle_nodes[1..].iter().rev() {
+                    comp.remove(&node);
+                    active_set.remove(&node);
+                    comp_unit.push(PlanStep::Direct(node));
+                }
+                comp_unit.push(PlanStep::FinalizeFromTemp {
+                    idx: breaker,
+                    temp_path,
+                });
+            }
+
+            if !comp_unit.is_empty() {
+                units.push(comp_unit);
+            }
         }
     }
 
@@ -1065,124 +1201,511 @@ fn find_free_suffixed_dst(
     None
 }
 
-enum MoveOutcome {
-    Renamed,
-    CrossDevicePendingUnlink(PathBuf),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
-/// Atomically move `src -> dst` without ever clobbering an existing file at `dst`.
-/// Falls back to a crash-safe copy + `sync_all` + same-dir atomic rename + byte-size verification
-/// on `ErrorKind::CrossesDevices` (refusing symlinks on cross-device moves).
-fn move_file_safe(src: &Path, dst: &Path) -> Result<MoveOutcome> {
+impl FileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    fn matches_same_source(&self, expected: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == expected.dev && self.ino == expected.ino
+        }
+        #[cfg(not(unix))]
+        {
+            self.len == expected.len && self.modified == expected.modified
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingCrossDeviceUnlink {
+    src_path: PathBuf,
+    expected_identity: FileIdentity,
+}
+
+#[derive(Debug)]
+enum MoveOutcome {
+    Renamed,
+    CrossDevicePendingUnlink(PendingCrossDeviceUnlink),
+}
+
+#[derive(Debug)]
+enum MoveError {
+    AlreadyExists(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl MoveError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::AlreadyExists(e) | Self::Other(e) => e,
+        }
+    }
+}
+
+/// Owned RAII cleanup guard armed strictly AFTER `create_new(true)` succeeds so pre-existing
+/// staging files can never be deleted on open/collision errors (F3).
+struct RemoveFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl RemoveFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for RemoveFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn fsync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let target = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Ok(d) = std::fs::File::open(target) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Verify post-move destination exists as a regular non-symlink file and extract `(size, inode)`
+/// (F30: never silently record `(None, None)` while reporting `Renamed`).
+fn verified_file_size_and_inode(path: &Path) -> Result<(Option<i64>, Option<i64>)> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("Failed inspecting destination '{}'", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "Destination '{}' is unexpectedly a symlink",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(anyhow!(
+            "Destination '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    let (size, inode) = metadata_size_and_inode(&meta);
+    Ok((
+        i64::try_from(size).ok(),
+        inode.and_then(|ino| i64::try_from(ino).ok()),
+    ))
+}
+
+fn create_unique_exdev_part_file(parent: &Path) -> Result<(std::fs::File, PathBuf), MoveError> {
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGE_COLLISION_RETRIES {
+        let seq = RENAME_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".fav-ren-copy-{pid}-{seq}.part"));
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(file) => return Ok((file, cand)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(MoveError::Other(anyhow!(
+                    "Failed creating cross-device staging file '{}': {e}",
+                    cand.display()
+                )));
+            }
+        }
+    }
+    Err(MoveError::Other(anyhow!(
+        "Exhausted cross-device staging file collision retries in '{}'",
+        parent.display()
+    )))
+}
+
+fn publish_file_no_replace(tmp_src: &Path, dst: &Path) -> Result<(), MoveError> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::fs::hard_link(tmp_src, dst) {
+        Ok(()) => {
+            fsync_dir_best_effort(parent);
+            let _ = std::fs::remove_file(tmp_src);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(MoveError::AlreadyExists(anyhow!(
+                "Refusing to overwrite existing path '{}' after cross-device copy",
+                dst.display()
+            )))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if std::fs::symlink_metadata(dst).is_ok() {
+                return Err(MoveError::AlreadyExists(anyhow!(
+                    "Refusing to overwrite existing path '{}' after cross-device copy",
+                    dst.display()
+                )));
+            }
+            std::fs::rename(tmp_src, dst).map_err(|re| {
+                MoveError::Other(anyhow!(
+                    "Failed atomically placing cross-device copy '{}' -> '{}': {re}",
+                    tmp_src.display(),
+                    dst.display()
+                ))
+            })?;
+            fsync_dir_best_effort(parent);
+            Ok(())
+        }
+        Err(e) => Err(MoveError::Other(anyhow!(
+            "Failed atomically linking cross-device copy '{}' -> '{}': {e}",
+            tmp_src.display(),
+            dst.display()
+        ))),
+    }
+}
+
+/// Cross-device copy helper (F3, F4, F5):
+/// 1. Opens and verifies `src` matches recorded `(dev, ino)` BEFORE creating any staging file.
+/// 2. Writes to `dst_parent/.fav-ren-copy-{pid}-{seq}.part` (excluded from `DiskIndex::scan`!)
+///    with collision retries and a post-create RAII `RemoveFileGuard`.
+/// 3. Verifies exact byte count and calls `sync_all` BEFORE atomically publishing `.part -> dst`
+///    without overwriting an existing `dst`, then best-effort fsyncs `dst_parent`.
+fn copy_file_cross_device_safe(
+    src: &Path,
+    dst: &Path,
+    src_meta: &std::fs::Metadata,
+) -> Result<PendingCrossDeviceUnlink, MoveError> {
+    if src_meta.file_type().is_symlink() {
+        return Err(MoveError::Other(anyhow!(
+            "Refusing to move symlink '{}'",
+            src.display()
+        )));
+    }
+    if !src_meta.file_type().is_file() {
+        return Err(MoveError::Other(anyhow!(
+            "Refusing to move non-regular file '{}'",
+            src.display()
+        )));
+    }
+    let expected_identity = FileIdentity::from_metadata(src_meta);
+
+    // Open `src` FIRST before creating any staging file so open failures never touch staging paths.
+    let mut reader = std::fs::File::open(src)
+        .map_err(|e| MoveError::Other(anyhow!("Failed opening source '{}': {e}", src.display())))?;
+    let open_meta = reader.metadata().map_err(|e| {
+        MoveError::Other(anyhow!(
+            "Failed inspecting open source '{}': {e}",
+            src.display()
+        ))
+    })?;
+    let open_identity = FileIdentity::from_metadata(&open_meta);
+    if !open_meta.file_type().is_file() || !open_identity.matches_same_source(&expected_identity) {
+        return Err(MoveError::Other(anyhow!(
+            "Source '{}' changed identity before cross-device copy",
+            src.display()
+        )));
+    }
+    let expected_len = open_meta.len();
+
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (mut writer, tmp_part) = create_unique_exdev_part_file(parent)?;
+    // Arm RAII cleanup strictly AFTER `create_new(true)` succeeded!
+    let mut cleanup_guard = RemoveFileGuard::new(tmp_part.clone());
+
+    let copied = std::io::copy(&mut reader, &mut writer).map_err(|e| {
+        MoveError::Other(anyhow!(
+            "Failed copying '{}' -> '{}': {e}",
+            src.display(),
+            tmp_part.display()
+        ))
+    })?;
+    writer.sync_all().map_err(|e| {
+        MoveError::Other(anyhow!(
+            "Failed syncing staging file '{}': {e}",
+            tmp_part.display()
+        ))
+    })?;
+    let written_len = writer
+        .metadata()
+        .map_err(|e| {
+            MoveError::Other(anyhow!(
+                "Failed inspecting staging file '{}': {e}",
+                tmp_part.display()
+            ))
+        })?
+        .len();
+    drop(writer);
+
+    let post_src_len = reader
+        .metadata()
+        .map_err(|e| {
+            MoveError::Other(anyhow!(
+                "Failed re-checking source '{}': {e}",
+                src.display()
+            ))
+        })?
+        .len();
+    if copied != expected_len || written_len != expected_len || post_src_len != expected_len {
+        return Err(MoveError::Other(anyhow!(
+            "Cross-device copy size mismatch for '{}' (expected {expected_len}, copied {copied}, written {written_len}, current source {post_src_len})",
+            src.display()
+        )));
+    }
+
+    publish_file_no_replace(&tmp_part, dst)?;
+    // Publication succeeded (`hard_link` already removed `tmp_part`, or `rename` moved it to `dst`).
+    cleanup_guard.disarm();
+
+    Ok(PendingCrossDeviceUnlink {
+        src_path: src.to_path_buf(),
+        expected_identity,
+    })
+}
+
+/// Verify `old_src` still refers to the exact same `(dev, ino)` recorded before the EXDEV copy
+/// before unlinking it, surfacing any identity mismatch or unlink failure as an error (F4).
+fn unlink_verified_cross_device_source(pending: &PendingCrossDeviceUnlink) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(&pending.src_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(anyhow!(
+                "source '{}' disappeared before cross-device cleanup",
+                pending.src_path.display()
+            ));
+        }
+        Err(e) => {
+            return Err(anyhow!(
+                "failed inspecting source '{}' before cross-device cleanup: {e}",
+                pending.src_path.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "refusing to unlink '{}': path was replaced by a symlink during cross-device copy",
+            pending.src_path.display()
+        ));
+    }
+    let current_id = FileIdentity::from_metadata(&meta);
+    if !current_id.matches_same_source(&pending.expected_identity) {
+        return Err(anyhow!(
+            "refusing to unlink '{}': file identity changed during cross-device copy (replacement file preserved)",
+            pending.src_path.display()
+        ));
+    }
+    std::fs::remove_file(&pending.src_path).with_context(|| {
+        format!(
+            "failed removing original source '{}' after cross-device copy",
+            pending.src_path.display()
+        )
+    })
+}
+
+/// Atomically move `src -> dst` without ever clobbering an existing file at `dst` (F2, F30):
+/// - Inspects `symlink_metadata(src)` upfront, uniformly refusing symlinks and non-regular files.
+/// - Uses stdlib `std::fs::hard_link(src, dst)` (atomic `AlreadyExists` failure!) followed by
+///   `std::fs::remove_file(src)` (rolling back `dst` only if `src` is still intact).
+/// - Falls back to checked `rename` only if `hard_link` returns `Unsupported`/`PermissionDenied`
+///   (e.g. FAT/exFAT/SMB), or to crash-safe `.part` copy on `CrossesDevices`.
+fn move_file_safe(src: &Path, dst: &Path) -> Result<MoveOutcome, MoveError> {
+    let src_meta = std::fs::symlink_metadata(src).map_err(|e| {
+        MoveError::Other(anyhow!("Failed inspecting source '{}': {e}", src.display()))
+    })?;
+    if src_meta.file_type().is_symlink() {
+        return Err(MoveError::Other(anyhow!(
+            "Refusing to move symlink '{}'",
+            src.display()
+        )));
+    }
+    if !src_meta.file_type().is_file() {
+        return Err(MoveError::Other(anyhow!(
+            "Refusing to move non-regular file '{}'",
+            src.display()
+        )));
+    }
+    let src_id = FileIdentity::from_metadata(&src_meta);
+
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create destination directory '{}'",
+        std::fs::create_dir_all(parent).map_err(|e| {
+            MoveError::Other(anyhow!(
+                "Failed to create destination directory '{}': {e}",
                 parent.display()
-            )
+            ))
         })?;
     }
+    let dst_parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
 
-    // TOCTOU safety guard: POSIX `rename()` silently overwrites existing files.
-    if std::fs::symlink_metadata(dst).is_ok() {
-        return Err(anyhow!(
-            "Refusing to overwrite existing path '{}' during rename",
-            dst.display()
-        ));
-    }
-
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(MoveOutcome::Renamed),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            let src_meta = std::fs::symlink_metadata(src)
-                .with_context(|| format!("Failed inspecting source '{}'", src.display()))?;
-            if src_meta.file_type().is_symlink() {
-                return Err(anyhow!(
-                    "Refusing cross-device copy of symlink '{}'",
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => match std::fs::remove_file(src) {
+            Ok(()) => {
+                fsync_dir_best_effort(dst_parent);
+                Ok(MoveOutcome::Renamed)
+            }
+            Err(remove_err) => {
+                // Only roll back `dst` if `src` still exists with the same identity so we never
+                // delete the only surviving link!
+                let src_still_intact = std::fs::symlink_metadata(src).ok().is_some_and(|m| {
+                    !m.file_type().is_symlink()
+                        && FileIdentity::from_metadata(&m).matches_same_source(&src_id)
+                });
+                if src_still_intact {
+                    let _ = std::fs::remove_file(dst);
+                }
+                Err(MoveError::Other(anyhow!(
+                    "Linked '{}' -> '{}' but failed removing source '{}': {remove_err}",
+                    src.display(),
+                    dst.display(),
                     src.display()
-                ));
+                )))
             }
-            let expected_len = src_meta.len();
-            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-            let ext = src
-                .extension()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("mp4");
-            let pid = std::process::id();
-            let seq = RENAME_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_dst = parent.join(format!(".fav-ren-{pid}-{seq}.{ext}"));
-
-            let copy_res = (|| -> Result<()> {
-                let mut reader = std::fs::File::open(src)
-                    .with_context(|| format!("Failed opening source '{}'", src.display()))?;
-                let mut writer = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_dst)
-                    .with_context(|| {
-                        format!(
-                            "Failed creating cross-device staging file '{}'",
-                            tmp_dst.display()
-                        )
-                    })?;
-                let copied = std::io::copy(&mut reader, &mut writer).with_context(|| {
-                    format!(
-                        "Failed copying '{}' -> '{}'",
-                        src.display(),
-                        tmp_dst.display()
-                    )
-                })?;
-                writer.sync_all().with_context(|| {
-                    format!("Failed syncing staging file '{}'", tmp_dst.display())
-                })?;
-                drop(writer);
-                if copied != expected_len {
-                    return Err(anyhow!(
-                        "Cross-device copy size mismatch for '{}' (expected {expected_len}, copied {copied})",
-                        src.display()
-                    ));
-                }
-                if std::fs::symlink_metadata(dst).is_ok() {
-                    return Err(anyhow!(
-                        "Refusing to overwrite existing path '{}' after cross-device copy",
-                        dst.display()
-                    ));
-                }
-                std::fs::rename(&tmp_dst, dst).with_context(|| {
-                    format!(
-                        "Failed atomically placing cross-device copy '{}' -> '{}'",
-                        tmp_dst.display(),
-                        dst.display()
-                    )
-                })?;
-                Ok(())
-            })();
-
-            if copy_res.is_err() {
-                let _ = std::fs::remove_file(&tmp_dst);
-            }
-            copy_res?;
-            Ok(MoveOutcome::CrossDevicePendingUnlink(src.to_path_buf()))
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(MoveError::AlreadyExists(anyhow!(
+                "Refusing to overwrite existing path '{}' during rename",
+                dst.display()
+            )))
         }
-        Err(e) => Err(anyhow!(
-            "Failed renaming '{}' -> '{}': {e}",
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_file_cross_device_safe(src, dst, &src_meta)
+                .map(MoveOutcome::CrossDevicePendingUnlink)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if std::fs::symlink_metadata(dst).is_ok() {
+                return Err(MoveError::AlreadyExists(anyhow!(
+                    "Refusing to overwrite existing path '{}' during rename",
+                    dst.display()
+                )));
+            }
+            match std::fs::rename(src, dst) {
+                Ok(()) => {
+                    fsync_dir_best_effort(dst_parent);
+                    Ok(MoveOutcome::Renamed)
+                }
+                Err(re) if re.kind() == std::io::ErrorKind::CrossesDevices => {
+                    copy_file_cross_device_safe(src, dst, &src_meta)
+                        .map(MoveOutcome::CrossDevicePendingUnlink)
+                }
+                Err(re) => Err(MoveError::Other(anyhow!(
+                    "Failed renaming '{}' -> '{}': {re}",
+                    src.display(),
+                    dst.display()
+                ))),
+            }
+        }
+        Err(e) => Err(MoveError::Other(anyhow!(
+            "Failed linking '{}' -> '{}': {e}",
             src.display(),
             dst.display()
-        )),
+        ))),
     }
 }
 
+/// Stage `src` to `planned_temp`, atomically retrying with fresh sibling `.fav-ren-*` names if
+/// another process concurrently created `planned_temp` between plan time and execution (F2).
+fn stage_file_to_unique_temp(src: &Path, planned_temp: &Path) -> Result<(PathBuf, MoveOutcome)> {
+    let parent = planned_temp
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| src.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| Path::new("."));
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mp4");
+    let pid = std::process::id();
+
+    let mut candidate = planned_temp.to_path_buf();
+    for _ in 0..MAX_STAGE_COLLISION_RETRIES {
+        match move_file_safe(src, &candidate) {
+            Ok(outcome) => return Ok((candidate, outcome)),
+            Err(MoveError::AlreadyExists(_)) => {
+                let seq = RENAME_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                candidate = parent.join(format!(".fav-ren-{pid}-{seq}.{ext}"));
+            }
+            Err(MoveError::Other(e)) => return Err(e),
+        }
+    }
+    Err(anyhow!(
+        "Exhausted staging temp-path collision retries for '{}'",
+        src.display()
+    ))
+}
+
 /// Remove empty directories vacated by cross-directory moves strictly inside `output_dir`,
-/// sorted deepest-first. Never removes `output_dir`, `.fav`, `.fav-tmp`, or non-empty dirs.
+/// sorted deepest-first. Canonicalizes `output_dir` and every candidate directory to guarantee
+/// strict descendant containment (never lexical `starts_with` alone) and never removes
+/// `output_dir`, `.fav`, `.fav-tmp`, symlinks, or non-empty dirs (F1).
 fn prune_vacated_empty_dirs(output_dir: &Path, vacated: &BTreeSet<PathBuf>) -> usize {
-    let mut dirs: Vec<PathBuf> = vacated
-        .iter()
-        .filter(|d| d.starts_with(output_dir) && d.as_path() != output_dir)
-        .cloned()
-        .collect();
+    let Ok(canon_output_dir) = std::fs::canonicalize(output_dir) else {
+        return 0;
+    };
+
+    let mut unique_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for d in vacated {
+        let Ok(canon_d) = std::fs::canonicalize(d) else {
+            continue;
+        };
+        if canon_d.starts_with(&canon_output_dir) && canon_d != canon_output_dir {
+            unique_dirs.insert(canon_d);
+        }
+    }
+
+    let mut dirs: Vec<PathBuf> = unique_dirs.into_iter().collect();
     // Deepest first so nested empty trees collapse cleanly in one pass.
     dirs.sort_by(|a, b| {
         b.components()
@@ -1196,7 +1719,7 @@ fn prune_vacated_empty_dirs(output_dir: &Path, vacated: &BTreeSet<PathBuf>) -> u
 
     for start_dir in dirs {
         let mut cur = start_dir;
-        while cur.starts_with(output_dir) && cur.as_path() != output_dir {
+        while cur.starts_with(&canon_output_dir) && cur != canon_output_dir {
             if seen_pruned.contains(&cur) {
                 break;
             }
@@ -1207,11 +1730,27 @@ fn prune_vacated_empty_dirs(output_dir: &Path, vacated: &BTreeSet<PathBuf>) -> u
             {
                 break;
             }
-            match std::fs::remove_dir(&cur) {
+            // Re-verify real directory and strict canonical containment right before `remove_dir`.
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                break;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                break;
+            }
+            let Ok(verified) = std::fs::canonicalize(&cur) else {
+                break;
+            };
+            if verified != cur
+                || !verified.starts_with(&canon_output_dir)
+                || verified == canon_output_dir
+            {
+                break;
+            }
+            match std::fs::remove_dir(&verified) {
                 Ok(()) => {
-                    seen_pruned.insert(cur.clone());
+                    seen_pruned.insert(verified.clone());
                     pruned += 1;
-                    match cur.parent() {
+                    match verified.parent() {
                         Some(p) => cur = p.to_path_buf(),
                         None => break,
                     }
@@ -1403,6 +1942,11 @@ async fn match_legacy_files_to_pages_1to1<'a>(
     if paths.is_empty() || pages.is_empty() || paths.len() > pages.len() {
         return None;
     }
+    // Reject malformed duplicate CIDs in remote page list.
+    let unique_remote_cids: HashSet<i64> = pages.iter().map(|pg| pg.cid).collect();
+    if unique_remote_cids.len() != pages.len() {
+        return None;
+    }
 
     if pages.len() == 1 && paths.len() == 1 {
         let p = &paths[0];
@@ -1561,11 +2105,190 @@ pub(crate) fn ensure_rename_execution_mode(
     Ok(())
 }
 
+/// Atomically persist a backfilled 0-page legacy media's `media_page` rows in ONE SQLite
+/// transaction:
+/// - Upserts the currently moved/relinked page as `Completed` with its latest path/size/inode.
+/// - Seeds all remaining pages from `/view` (`on_conflict_do_nothing`): matched siblings as
+///   `Completed` at their pre-move disk path, unmatched siblings as `Pending` (`None` path).
+/// - If any page from `/view` was unmatched on disk, transitions `media.state` to `Pending` in the
+///   same transaction so `reconcile`/`pull` never silently orphans missing pages (F19).
+#[allow(clippy::too_many_arguments)]
+async fn persist_legacy_backfill_page_tx(
+    db: &Db,
+    media_id: i64,
+    cid: i64,
+    page: i32,
+    part: &str,
+    local_path: String,
+    file_size: Option<i64>,
+    file_inode: Option<i64>,
+    plan: &BackfillMediaPlan,
+) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let txn = db.conn.begin().await?;
+
+    let active_model = media_page::Model {
+        media_id,
+        cid,
+        page,
+        part: part.to_owned(),
+        state: MediaPageState::Completed.to_string(),
+        local_path: Some(local_path),
+        downloaded_at: Some(now),
+        file_size,
+        file_inode,
+    }
+    .into_active_model();
+    media_page::Entity::insert_many([active_model])
+        .on_conflict(
+            OnConflict::columns([media_page::Column::MediaId, media_page::Column::Cid])
+                .update_columns([
+                    media_page::Column::Page,
+                    media_page::Column::Part,
+                    media_page::Column::State,
+                    media_page::Column::LocalPath,
+                    media_page::Column::DownloadedAt,
+                    media_page::Column::FileSize,
+                    media_page::Column::FileInode,
+                ])
+                .to_owned(),
+        )
+        .exec_without_returning(&txn)
+        .await?;
+
+    let siblings: Vec<media_page::ActiveModel> = plan
+        .pages
+        .iter()
+        .filter(|p| p.cid != cid)
+        .map(|p| match &p.matched_pre_move {
+            Some((rel, sz, ino)) => media_page::Model {
+                media_id,
+                cid: p.cid,
+                page: p.page,
+                part: p.part.clone(),
+                state: MediaPageState::Completed.to_string(),
+                local_path: Some(rel.clone()),
+                downloaded_at: Some(now),
+                file_size: *sz,
+                file_inode: *ino,
+            },
+            None => media_page::Model {
+                media_id,
+                cid: p.cid,
+                page: p.page,
+                part: p.part.clone(),
+                state: MediaPageState::Pending.to_string(),
+                local_path: None,
+                downloaded_at: None,
+                file_size: None,
+                file_inode: None,
+            },
+        })
+        .map(|m| m.into_active_model())
+        .collect();
+    for chunk in siblings.chunks(crate::db::CHUNK_SIZE) {
+        media_page::Entity::insert_many(chunk.iter().cloned())
+            .on_conflict_do_nothing()
+            .exec_without_returning(&txn)
+            .await?;
+    }
+
+    if plan.has_unmatched_pages {
+        media::Entity::update_many()
+            .col_expr(
+                media::Column::State,
+                Expr::value(MediaState::Pending.as_str()),
+            )
+            .col_expr(
+                media::Column::LastError,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(media::Column::UpdatedAt, Expr::value(Some(now)))
+            .filter(
+                Condition::all()
+                    .add(media::Column::Id.eq(media_id))
+                    .add(media::Column::State.eq(MediaState::Completed.as_str())),
+            )
+            .exec(&txn)
+            .await?;
+    }
+
+    txn.commit().await?;
+    Ok(())
+}
+
+/// Summary of all disk, DB, and config mutations pending interactive confirmation (F31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenameMutationSummary {
+    planned_moves: usize,
+    relink_only: usize,
+    deferred_up_updates: usize,
+    deferred_expired_accounts: usize,
+    save_config: bool,
+}
+
+impl RenameMutationSummary {
+    fn has_mutations(&self) -> bool {
+        self.planned_moves > 0
+            || self.relink_only > 0
+            || self.deferred_up_updates > 0
+            || self.deferred_expired_accounts > 0
+            || self.save_config
+    }
+
+    fn confirmation_prompt(&self) -> String {
+        let mut extras: Vec<String> = Vec::new();
+        if self.relink_only > 0 {
+            extras.push(format!("{} DB relink(s)", self.relink_only));
+        }
+        if self.deferred_up_updates > 0 {
+            extras.push(format!(
+                "{} UP metadata update(s)",
+                self.deferred_up_updates
+            ));
+        }
+        if self.deferred_expired_accounts > 0 {
+            extras.push(format!(
+                "{} expired account update(s)",
+                self.deferred_expired_accounts
+            ));
+        }
+        if self.save_config {
+            extras.push("save filename_style config".to_owned());
+        }
+        let extra_str = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" (+ {})", extras.join(", "))
+        };
+        format!(
+            "Apply {} rename(s){extra_str} on disk and update database? [y/N] ",
+            self.planned_moves
+        )
+    }
+}
+
+fn canonical_path_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Core execution engine for `fav rename` (`mv` / `migrate`), returning the structured
 /// [`RenameReport`] for both CLI presentation and integration tests.
 pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppResult<RenameReport> {
     ensure_rename_execution_mode(&opts, ctx.runtime.non_interactive)?;
+    rename_with_report_inner(ctx, opts, None).await
+}
 
+type ConfirmCallback = Box<dyn FnOnce(&str, &RenameReport) -> Result<bool> + Send>;
+
+async fn rename_with_report_inner(
+    ctx: &AppContext,
+    opts: RenameOptions,
+    confirm_override: Option<ConfirmCallback>,
+) -> AppResult<RenameReport> {
     // Strictly avoid disk/DB mutations before interactive `[y/N]` confirmation (and in `--dry-run`).
     let read_only_preflight = opts.dry_run || !opts.apply;
 
@@ -1657,7 +2380,23 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
     for p in all_pages {
         pages_by_media.entry(p.media_id).or_default().push(p);
     }
-    let mut primary_ups = ctx.db.primary_ups_for_media_ids(&media_ids).await?;
+    let mut primary_ups: HashMap<i64, PrimaryUp> =
+        ctx.db.primary_up_infos_for_media_ids(&media_ids).await?;
+
+    // Build global canonical completed-page ownership index (defense-in-depth for F8, even under
+    // `--no-recheck` and across out-of-scope / inactive completed pages).
+    let mut global_completed_owners: HashMap<PathBuf, Vec<(i64, i64)>> = HashMap::new();
+    for cp in ctx.db.all_completed_pages().await? {
+        if let Some(raw) = cp.local_path.as_deref()
+            && let Some(resolved) = try_resolve_recorded_path(&output_dir, raw)
+            && std::fs::symlink_metadata(&resolved).is_ok()
+        {
+            global_completed_owners
+                .entry(canonical_path_key(&resolved))
+                .or_default()
+                .push((cp.media_id, cp.cid));
+        }
+    }
 
     // Optional `--fetch-missing-meta` online backfill (strictly opt-in; default 100% offline).
     let mut fetched_meta: HashMap<i64, MediaInfoData> = HashMap::new();
@@ -1670,13 +2409,19 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
         for ml in &reconcile_report.matched_legacy {
             need_fetch.insert(ml.media_id);
         }
+        // F20: also fetch `/view` for ambiguous 0-page legacy medias so markerless multi-file
+        // medias carrying valid container CID tags can be disambiguated 1-to-1!
+        for (amb_id, _) in &reconcile_report.ambiguous_legacy_ids {
+            need_fetch.insert(*amb_id);
+        }
         if target_style != FilenameStyle::Legacy {
             for &mid in &media_ids {
-                let has_real_up = primary_ups
+                // F16: also fetch when `PrimaryUp.is_owner == false` (migrated multi-UP fallback
+                // lacking an authoritative owner!).
+                let has_authoritative_real_up = primary_ups
                     .get(&mid)
-                    .and_then(|(uid, name)| real_up_name(*uid, name))
-                    .is_some();
-                if !has_real_up {
+                    .is_some_and(|pu| pu.is_owner && real_up_name(pu.up_id, &pu.name).is_some());
+                if !has_authoritative_real_up {
                     need_fetch.insert(mid);
                 }
             }
@@ -1694,7 +2439,14 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                 if info.owner.mid > 0
                     && let Some(owner_name) = real_up_name(info.owner.mid, &info.owner.name)
                 {
-                    primary_ups.insert(*aid, (info.owner.mid, owner_name.to_owned()));
+                    primary_ups.insert(
+                        *aid,
+                        PrimaryUp {
+                            up_id: info.owner.mid,
+                            name: owner_name.to_owned(),
+                            is_owner: true,
+                        },
+                    );
                 }
             }
             fetched_meta = res.fetched;
@@ -1708,7 +2460,7 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
         )));
     }
 
-    // Build candidate move list + pre-known skipped items (missing / ambiguous / legacy ambiguous).
+    // Build candidate move list + pre-known skipped items (missing / ambiguous / legacy ambiguous / unverified).
     let mut candidates: Vec<CandidateMove> = Vec::new();
     let mut pre_skipped: Vec<RenameItem> = Vec::new();
     let mut missing_up_medias: BTreeSet<i64> = BTreeSet::new();
@@ -1723,6 +2475,11 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
     }
     let missing_page_set: HashSet<(i64, i64)> = reconcile_report
         .missing_pages
+        .iter()
+        .map(|m| (m.media_id, m.cid))
+        .collect();
+    let unverified_page_set: HashSet<(i64, i64)> = reconcile_report
+        .unverified_pages
         .iter()
         .map(|m| (m.media_id, m.cid))
         .collect();
@@ -1742,8 +2499,8 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
         }
         let total_pages = pages.len();
         let up_entry = primary_ups.get(&m.id);
-        let up_id = up_entry.map(|(id, _)| *id);
-        let up_name = up_entry.and_then(|(id, name)| real_up_name(*id, name));
+        let up_id = up_entry.map(|pu| pu.up_id);
+        let up_name = up_entry.and_then(|pu| real_up_name(pu.up_id, &pu.name));
         if target_style != FilenameStyle::Legacy && up_name.is_none() {
             missing_up_medias.insert(m.id);
         }
@@ -1754,6 +2511,13 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
             }
             let key = (m.id, page.cid);
             if let Some(amb) = ambiguous_page_map.get(&key) {
+                let detail = match amb.reason {
+                    AmbiguityReason::DuplicateRecordedPath => format!(
+                        "DuplicateRecordedPath: file [{}] is referenced by multiple completed pages",
+                        amb.candidates.join(", ")
+                    ),
+                    other => format!("{other:?}: candidates [{}]", amb.candidates.join(", ")),
+                };
                 pre_skipped.push(RenameItem {
                     media_id: m.id,
                     bv_id: m.bv_id.clone(),
@@ -1763,11 +2527,24 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                     new_path: None,
                     status: RenameItemStatus::SkippedAmbiguous,
                     two_phase: false,
-                    detail: Some(format!(
-                        "{:?}: candidates [{}]",
-                        amb.reason,
-                        amb.candidates.join(", ")
-                    )),
+                    detail: Some(detail),
+                });
+                continue;
+            }
+            if unverified_page_set.contains(&key) {
+                pre_skipped.push(RenameItem {
+                    media_id: m.id,
+                    bv_id: m.bv_id.clone(),
+                    cid: Some(page.cid),
+                    page: Some(page.page),
+                    old_path: page.local_path.clone(),
+                    new_path: None,
+                    status: RenameItemStatus::SkippedUnverified,
+                    two_phase: false,
+                    detail: Some(
+                        "unverified because container-tag probe cap was reached; re-run with `--deep`"
+                            .to_owned(),
+                    ),
                 });
                 continue;
             }
@@ -1786,17 +2563,38 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                 continue;
             }
 
-            let (src_full, needs_db_relink) =
-                if let Some(exact) = reconcile_report.verified_page_paths.get(&key) {
-                    (exact.clone(), false)
-                } else if let Some(rel) = relocated_by_key.get(&key) {
-                    (
-                        resolve_recorded_path(&output_dir, &rel.new_local_path),
-                        true,
-                    )
+            // F1: consume native `PathBuf` directly from reconcile (`verified_page_paths` and
+            // `RelocatedPage.new_full_path`) instead of round-tripping through separator splitting.
+            let (src_full, needs_db_relink) = if let Some(exact) =
+                reconcile_report.verified_page_paths.get(&key)
+            {
+                (exact.clone(), false)
+            } else if let Some(rel) = relocated_by_key.get(&key) {
+                let full = if !rel.new_full_path.as_os_str().is_empty() {
+                    rel.new_full_path.clone()
+                } else if let Some(p) = try_resolve_recorded_path(&output_dir, &rel.new_local_path)
+                {
+                    p
                 } else {
+                    pre_skipped.push(RenameItem {
+                        media_id: m.id,
+                        bv_id: m.bv_id.clone(),
+                        cid: Some(page.cid),
+                        page: Some(page.page),
+                        old_path: Some(rel.new_local_path.clone()),
+                        new_path: None,
+                        status: RenameItemStatus::SkippedAmbiguous,
+                        two_phase: false,
+                        detail: Some(
+                            "rejected unsafe relocated path containing traversal".to_owned(),
+                        ),
+                    });
                     continue;
                 };
+                (full, true)
+            } else {
+                continue;
+            };
 
             let ext = src_full
                 .extension()
@@ -1851,7 +2649,7 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
         }
     }
 
-    // 2. Legacy v1.x 0-page medias: matched, ambiguous, and missing.
+    // 2. Legacy v1.x 0-page medias: missing, unverified, ambiguous, and matched.
     for &missing_id in &reconcile_report.missing_legacy_ids {
         if let Some(m) = media_by_id.get(&missing_id) {
             pre_skipped.push(RenameItem {
@@ -1868,8 +2666,9 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
         }
     }
 
-    for (amb_id, cands) in &reconcile_report.ambiguous_legacy_ids {
-        if let Some(m) = media_by_id.get(amb_id) {
+    // F21: report budget-capped unverified legacy medias clearly without treating them as Missing.
+    for &unverified_id in &reconcile_report.unverified_legacy_ids {
+        if let Some(m) = media_by_id.get(&unverified_id) {
             pre_skipped.push(RenameItem {
                 media_id: m.id,
                 bv_id: m.bv_id.clone(),
@@ -1877,14 +2676,187 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                 page: None,
                 old_path: None,
                 new_path: None,
-                status: RenameItemStatus::SkippedAmbiguous,
+                status: RenameItemStatus::SkippedUnverified,
                 two_phase: false,
-                detail: Some(format!(
-                    "ambiguous legacy v1.x disk matches [{}]",
-                    cands.join(", ")
-                )),
+                detail: Some(
+                    "legacy v1.x media unverified because container-tag probe cap was reached; re-run with `--deep`"
+                        .to_owned(),
+                ),
             });
         }
+    }
+
+    // Helper for F19 + F20: verify 1-to-1 correspondence against `/view` `info.pages` and emit
+    // transactional `BackfillLegacyPage` candidates carrying the full `BackfillMediaPlan` so
+    // matched + unmatched sibling pages are committed atomically without silent orphaning.
+    let try_backfill_legacy_with_view = async |m: &media::Model,
+                                               info: &MediaInfoData,
+                                               full_paths: &[PathBuf],
+                                               up_id: Option<i64>,
+                                               up_name: Option<&str>,
+                                               out_candidates: &mut Vec<CandidateMove>,
+                                               nested_hint_count: &mut usize|
+           -> bool {
+        let eff_title = if !info.title.trim().is_empty() {
+            info.title.as_str()
+        } else {
+            m.title.as_str()
+        };
+        let eff_bvid = if !info.bvid.trim().is_empty() {
+            info.bvid.as_str()
+        } else {
+            m.bv_id.as_str()
+        };
+        // F8: refuse if any legacy candidate file is already referenced by a completed `media_page`.
+        if full_paths
+            .iter()
+            .any(|p| global_completed_owners.contains_key(&canonical_path_key(p)))
+        {
+            return false;
+        }
+        let Some(mapped) = match_legacy_files_to_pages_1to1(
+            m.id,
+            eff_title,
+            up_name,
+            full_paths,
+            &info.pages,
+            ctx.muxer.as_ref(),
+        )
+        .await
+        else {
+            return false;
+        };
+
+        let mut matched_by_cid: HashMap<i64, (String, Option<i64>, Option<i64>)> = HashMap::new();
+        for (src_full, pg) in &mapped {
+            let rel = relative_local_path(&output_dir, src_full);
+            let (sz, ino) = file_size_and_inode(src_full);
+            matched_by_cid.insert(pg.cid, (rel, sz, ino));
+        }
+        let page_seeds: Vec<BackfillPageSeed> = info
+            .pages
+            .iter()
+            .map(|pg| BackfillPageSeed {
+                cid: pg.cid,
+                page: pg.page as i32,
+                part: pg.part.clone(),
+                matched_pre_move: matched_by_cid.get(&pg.cid).cloned(),
+            })
+            .collect();
+        let has_unmatched_pages = page_seeds.iter().any(|s| s.matched_pre_move.is_none());
+        let backfill_plan = Arc::new(BackfillMediaPlan {
+            pages: page_seeds,
+            has_unmatched_pages,
+        });
+
+        let total_pages = info.pages.len();
+        for (src_full, pg) in mapped {
+            let ext = src_full
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mp4")
+                .to_owned();
+            let filename_ctx = FilenameContext {
+                aid: m.id,
+                bv_id: eff_bvid,
+                up_name,
+                up_id,
+                title: eff_title,
+                cid: Some(pg.cid),
+                page: pg.page,
+                total_pages,
+                part: &pg.part,
+                ext: &ext,
+            };
+            let (dst_full, dst_db_local_path, nested_hint) = compute_target_paths(
+                &output_dir,
+                target_style,
+                opts.subdirs,
+                &src_full,
+                &filename_ctx,
+                None,
+            );
+            if nested_hint {
+                *nested_hint_count += 1;
+            }
+            out_candidates.push(CandidateMove {
+                media_id: m.id,
+                bv_id: eff_bvid.to_owned(),
+                title: eff_title.to_owned(),
+                up_name: up_name.map(str::to_owned),
+                up_id,
+                cid: Some(pg.cid),
+                page: pg.page as i32,
+                total_pages,
+                part: pg.part.clone(),
+                ext,
+                src_display: relative_local_path(&output_dir, &src_full),
+                src_full,
+                dst_full,
+                dst_db_local_path,
+                db_target: DbUpdateTarget::BackfillLegacyPage {
+                    cid: pg.cid,
+                    page: pg.page as i32,
+                    part: pg.part.clone(),
+                    plan: Arc::clone(&backfill_plan),
+                },
+                needs_db_relink: true,
+                is_case_only: false,
+            });
+        }
+        true
+    };
+
+    // F20: under `--fetch-missing-meta`, attempt 1-to-1 disambiguation (CID tags / page markers)
+    // for `ambiguous_legacy_ids` against fetched `/view` pages before keeping `SkippedAmbiguous`!
+    for (amb_id, cands) in &reconcile_report.ambiguous_legacy_ids {
+        let Some(m) = media_by_id.get(amb_id) else {
+            continue;
+        };
+        let up_entry = primary_ups.get(&m.id);
+        let up_id = up_entry.map(|pu| pu.up_id);
+        let up_name = up_entry.and_then(|pu| real_up_name(pu.up_id, &pu.name));
+        if target_style != FilenameStyle::Legacy && up_name.is_none() {
+            missing_up_medias.insert(m.id);
+        }
+
+        if let Some(info) = fetched_meta.get(&m.id) {
+            let resolved_paths: Option<Vec<PathBuf>> = cands
+                .iter()
+                .map(|rel| try_resolve_recorded_path(&output_dir, rel))
+                .collect();
+            if let Some(full_paths) = resolved_paths
+                && !full_paths.is_empty()
+                && try_backfill_legacy_with_view(
+                    m,
+                    info,
+                    &full_paths,
+                    up_id,
+                    up_name,
+                    &mut candidates,
+                    &mut by_up_nested_hint_count,
+                )
+                .await
+            {
+                continue;
+            }
+        }
+
+        pre_skipped.push(RenameItem {
+            media_id: m.id,
+            bv_id: m.bv_id.clone(),
+            cid: None,
+            page: None,
+            old_path: None,
+            new_path: None,
+            status: RenameItemStatus::SkippedAmbiguous,
+            two_phase: false,
+            detail: Some(format!(
+                "ambiguous legacy v1.x disk matches [{}]",
+                cands.join(", ")
+            )),
+        });
     }
 
     for matched in &reconcile_report.matched_legacy {
@@ -1892,97 +2864,22 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
             continue;
         };
         let up_entry = primary_ups.get(&m.id);
-        let up_id = up_entry.map(|(id, _)| *id);
-        let up_name = up_entry.and_then(|(id, name)| real_up_name(*id, name));
+        let up_id = up_entry.map(|pu| pu.up_id);
+        let up_name = up_entry.and_then(|pu| real_up_name(pu.up_id, &pu.name));
         if target_style != FilenameStyle::Legacy && up_name.is_none() {
             missing_up_medias.insert(m.id);
         }
 
-        let full_paths: Vec<PathBuf> = matched
-            .paths
-            .iter()
-            .map(|rel| resolve_recorded_path(&output_dir, rel))
-            .collect();
-
-        // 2a. If `--fetch-missing-meta` returned `/view`, verify strict 1-to-1 correspondence!
-        if let Some(info) = fetched_meta.get(&m.id) {
-            let eff_title = if !info.title.trim().is_empty() {
-                info.title.as_str()
-            } else {
-                m.title.as_str()
-            };
-            let eff_bvid = if !info.bvid.trim().is_empty() {
-                info.bvid.as_str()
-            } else {
-                m.bv_id.as_str()
-            };
-            if let Some(mapped) = match_legacy_files_to_pages_1to1(
-                m.id,
-                eff_title,
-                up_name,
-                &full_paths,
-                &info.pages,
-                ctx.muxer.as_ref(),
-            )
-            .await
-            {
-                let total_pages = info.pages.len();
-                for (src_full, pg) in mapped {
-                    let ext = src_full
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("mp4")
-                        .to_owned();
-                    let filename_ctx = FilenameContext {
-                        aid: m.id,
-                        bv_id: eff_bvid,
-                        up_name,
-                        up_id,
-                        title: eff_title,
-                        cid: Some(pg.cid),
-                        page: pg.page,
-                        total_pages,
-                        part: &pg.part,
-                        ext: &ext,
-                    };
-                    let (dst_full, dst_db_local_path, nested_hint) = compute_target_paths(
-                        &output_dir,
-                        target_style,
-                        opts.subdirs,
-                        &src_full,
-                        &filename_ctx,
-                        None,
-                    );
-                    if nested_hint {
-                        by_up_nested_hint_count += 1;
-                    }
-                    candidates.push(CandidateMove {
-                        media_id: m.id,
-                        bv_id: eff_bvid.to_owned(),
-                        title: eff_title.to_owned(),
-                        up_name: up_name.map(str::to_owned),
-                        up_id,
-                        cid: Some(pg.cid),
-                        page: pg.page as i32,
-                        total_pages,
-                        part: pg.part.clone(),
-                        ext,
-                        src_display: relative_local_path(&output_dir, &src_full),
-                        src_full,
-                        dst_full,
-                        dst_db_local_path,
-                        db_target: DbUpdateTarget::BackfillLegacyPage {
-                            cid: pg.cid,
-                            page: pg.page as i32,
-                            part: pg.part.clone(),
-                        },
-                        needs_db_relink: true,
-                        is_case_only: false,
-                    });
-                }
-                continue;
-            } else {
+        // F1: consume native `PathBuf`s directly from `MatchedLegacyMedia.full_paths`.
+        let full_paths: Vec<PathBuf> = if !matched.full_paths.is_empty() {
+            matched.full_paths.clone()
+        } else {
+            let Some(resolved) = matched
+                .paths
+                .iter()
+                .map(|rel| try_resolve_recorded_path(&output_dir, rel))
+                .collect::<Option<Vec<PathBuf>>>()
+            else {
                 pre_skipped.push(RenameItem {
                     media_id: m.id,
                     bv_id: m.bv_id.clone(),
@@ -1990,15 +2887,45 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                     page: None,
                     old_path: matched.paths.first().cloned(),
                     new_path: None,
-                    status: RenameItemStatus::SkippedLegacyAmbiguous,
+                    status: RenameItemStatus::SkippedAmbiguous,
                     two_phase: false,
-                    detail: Some(
-                        "could not verify 1-to-1 correspondence between legacy files and Bilibili pages"
-                            .to_owned(),
-                    ),
+                    detail: Some("rejected unsafe legacy path containing traversal".to_owned()),
                 });
                 continue;
+            };
+            resolved
+        };
+
+        // 2a. If `--fetch-missing-meta` returned `/view`, verify strict 1-to-1 correspondence!
+        if let Some(info) = fetched_meta.get(&m.id) {
+            if try_backfill_legacy_with_view(
+                m,
+                info,
+                &full_paths,
+                up_id,
+                up_name,
+                &mut candidates,
+                &mut by_up_nested_hint_count,
+            )
+            .await
+            {
+                continue;
             }
+            pre_skipped.push(RenameItem {
+                media_id: m.id,
+                bv_id: m.bv_id.clone(),
+                cid: None,
+                page: None,
+                old_path: matched.paths.first().cloned(),
+                new_path: None,
+                status: RenameItemStatus::SkippedLegacyAmbiguous,
+                two_phase: false,
+                detail: Some(
+                    "could not verify 1-to-1 correspondence between legacy files and Bilibili pages"
+                        .to_owned(),
+                ),
+            });
+            continue;
         }
 
         // 2b. Offline 0-page legacy path: reuse Phase 2's title+UP-masked canonical page extractor
@@ -2163,12 +3090,64 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
 
     // Build conflict-resolved, topologically ordered rename plan.
     let case_insensitive = detect_case_insensitive_fs(&output_dir, read_only_preflight);
+
+    // F8 (defense-in-depth): quarantine any candidate whose source file is shared with another
+    // candidate OR referenced by another completed page (even out-of-scope or under `--no-recheck`).
+    let mut cand_canon_counts: HashMap<PathBuf, usize> = HashMap::new();
+    let mut cand_norm_counts: HashMap<String, usize> = HashMap::new();
+    for c in &candidates {
+        *cand_canon_counts
+            .entry(canonical_path_key(&c.src_full))
+            .or_insert(0) += 1;
+        *cand_norm_counts
+            .entry(norm_path_key(&c.src_full, case_insensitive))
+            .or_insert(0) += 1;
+    }
+    let mut filtered_candidates: Vec<CandidateMove> = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let canon_src = canonical_path_key(&c.src_full);
+        let norm_src = norm_path_key(&c.src_full, case_insensitive);
+        let dup_among_candidates = cand_canon_counts.get(&canon_src).copied().unwrap_or(0) > 1
+            || cand_norm_counts.get(&norm_src).copied().unwrap_or(0) > 1;
+        let other_db_owner = global_completed_owners.get(&canon_src).and_then(|owners| {
+            owners
+                .iter()
+                .copied()
+                .find(|&(oid, ocid)| oid != c.media_id || Some(ocid) != c.cid)
+        });
+        if dup_among_candidates || other_db_owner.is_some() {
+            let detail = match other_db_owner {
+                Some((oid, ocid)) => format!(
+                    "DuplicateRecordedPath: source '{}' is also referenced by completed page (av{oid}, cid {ocid})",
+                    c.src_display
+                ),
+                None => format!(
+                    "DuplicateRecordedPath: multiple rename candidates reference the same source file '{}'",
+                    c.src_display
+                ),
+            };
+            pre_skipped.push(RenameItem {
+                media_id: c.media_id,
+                bv_id: c.bv_id,
+                cid: c.cid,
+                page: Some(c.page),
+                old_path: Some(c.src_display),
+                new_path: None,
+                status: RenameItemStatus::SkippedAmbiguous,
+                two_phase: false,
+                detail: Some(detail),
+            });
+        } else {
+            filtered_candidates.push(c);
+        }
+    }
+
     let plan = build_rename_plan_with_case_sensitivity(
         &output_dir,
         target_style,
         opts.on_conflict,
         opts.subdirs,
-        candidates,
+        filtered_candidates,
         case_insensitive,
     );
 
@@ -2275,23 +3254,50 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
         return Ok(report);
     }
 
+    // Prepare deferred UP/owner metadata updates BEFORE checking `has_mutations` so interactive
+    // confirmation covers ALL pending DB writes even when 0 file moves are planned (F31).
+    let mut ups_to_upsert: Vec<up::Model> = Vec::new();
+    let mut owner_links: Vec<media_up::Model> = Vec::new();
+    for (&aid, info) in &fetched_meta {
+        if info.owner.mid > 0
+            && let Some(owner_name) = real_up_name(info.owner.mid, &info.owner.name)
+        {
+            ups_to_upsert.push(up::Model {
+                up_id: info.owner.mid,
+                name: owner_name.to_owned(),
+                state: UpState::Inactive.to_string(),
+                sync_complete: false,
+                resume_page: None,
+            });
+            owner_links.push(media_up::Model {
+                id: aid,
+                up_id: info.owner.mid,
+                from_up_feed: false,
+                is_owner: true,
+            });
+        }
+    }
+
     let planned_move_count: usize = plan
         .units
         .iter()
         .flat_map(|u| u.iter())
         .filter(|s| matches!(s, PlanStep::Direct(_) | PlanStep::FinalizeFromTemp { .. }))
         .count();
-    let has_mutations =
-        planned_move_count > 0 || !plan.relink_only_indices.is_empty() || opts.save_config;
+    let mutation_summary = RenameMutationSummary {
+        planned_moves: planned_move_count,
+        relink_only: plan.relink_only_indices.len(),
+        deferred_up_updates: owner_links.len(),
+        deferred_expired_accounts: if read_only_preflight {
+            expired_account_ids.len()
+        } else {
+            0
+        },
+        save_config: opts.save_config,
+    };
 
     // Interactive confirmation / non-TTY guard when `--apply` / `--yes` was NOT passed.
-    if has_mutations && !opts.apply {
-        let term = Term::stderr();
-        if ctx.runtime.non_interactive || !term.is_term() {
-            return Err(AppError::usage(anyhow!(
-                "Pass --apply (or --yes) to execute renames non-interactively, or --dry-run to preview."
-            )));
-        }
+    if mutation_summary.has_mutations() && !opts.apply {
         let preview_items = build_preview_items();
         let mut preview_report = RenameReport::from_items(
             target_style,
@@ -2302,29 +3308,35 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
             false,
             preview_items,
         );
-        let preview_table = render_rename_report(
-            &preview_report,
-            OutputFormat::Table,
-            TableOptions::detect(opts.wide, ctx.runtime.color),
-        )?;
-        if !preview_table.is_empty() {
-            eprintln!("{preview_table}");
-        }
-        eprint!(
-            "Apply {} rename(s){} on disk and update database? [y/N] ",
-            planned_move_count,
-            if !plan.relink_only_indices.is_empty() {
-                format!(" (+ {} DB relink(s))", plan.relink_only_indices.len())
-            } else {
-                String::new()
+        let prompt_text = mutation_summary.confirmation_prompt();
+
+        let confirmed = if let Some(confirm_cb) = confirm_override {
+            confirm_cb(&prompt_text, &preview_report)?
+        } else {
+            let term = Term::stderr();
+            if ctx.runtime.non_interactive || !term.is_term() {
+                return Err(AppError::usage(anyhow!(
+                    "Pass --apply (or --yes) to execute renames non-interactively, or --dry-run to preview."
+                )));
             }
-        );
-        let _ = std::io::stderr().flush();
-        let answer = term
-            .read_line()
-            .context("Failed reading confirmation from terminal")?;
-        let normalized = answer.trim().to_ascii_lowercase();
-        if normalized != "y" && normalized != "yes" {
+            let preview_table = render_rename_report(
+                &preview_report,
+                OutputFormat::Table,
+                TableOptions::detect(opts.wide, ctx.runtime.color),
+            )?;
+            if !preview_table.is_empty() {
+                eprintln!("{preview_table}");
+            }
+            eprint!("{prompt_text}");
+            let _ = std::io::stderr().flush();
+            let answer = term
+                .read_line()
+                .context("Failed reading confirmation from terminal")?;
+            let normalized = answer.trim().to_ascii_lowercase();
+            normalized == "y" || normalized == "yes"
+        };
+
+        if !confirmed {
             eprintln!("Aborted.");
             preview_report.aborted = true;
             return Ok(preview_report);
@@ -2341,34 +3353,11 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                 .await;
         }
     }
-    if !fetched_meta.is_empty() {
-        let mut ups_to_upsert: Vec<up::Model> = Vec::new();
-        let mut owner_links: Vec<media_up::Model> = Vec::new();
-        for (&aid, info) in &fetched_meta {
-            if info.owner.mid > 0
-                && let Some(owner_name) = real_up_name(info.owner.mid, &info.owner.name)
-            {
-                ups_to_upsert.push(up::Model {
-                    up_id: info.owner.mid,
-                    name: owner_name.to_owned(),
-                    state: UpState::Inactive.to_string(),
-                    sync_complete: false,
-                    resume_page: None,
-                });
-                owner_links.push(media_up::Model {
-                    id: aid,
-                    up_id: info.owner.mid,
-                    from_up_feed: false,
-                    is_owner: true,
-                });
-            }
-        }
-        if !ups_to_upsert.is_empty() {
-            ctx.db.upsert_ups(ups_to_upsert).await?;
-        }
-        if !owner_links.is_empty() {
-            ctx.db.upsert_owner_media_ups(owner_links).await?;
-        }
+    if !ups_to_upsert.is_empty() {
+        ctx.db.upsert_ups(ups_to_upsert).await?;
+    }
+    if !owner_links.is_empty() {
+        ctx.db.upsert_owner_media_ups(owner_links).await?;
     }
 
     // Spawn a lightweight Ctrl-C listener checked strictly BETWEEN atomic execution units.
@@ -2402,7 +3391,49 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
     // Apply DB-only relinks / legacy backfills where file is already at target path.
     for &idx in &plan.relink_only_indices {
         let c = &plan.candidates[idx];
-        let (size, inode) = file_size_and_inode(&c.dst_full);
+        let (size, inode) = match std::fs::metadata(&c.dst_full) {
+            Ok(meta) if meta.is_file() => {
+                let (sz, ino) = metadata_size_and_inode(&meta);
+                (
+                    i64::try_from(sz).ok(),
+                    ino.and_then(|v| i64::try_from(v).ok()),
+                )
+            }
+            Ok(_) => {
+                result_items.push(RenameItem {
+                    media_id: c.media_id,
+                    bv_id: c.bv_id.clone(),
+                    cid: c.cid,
+                    page: Some(c.page),
+                    old_path: Some(c.src_display.clone()),
+                    new_path: Some(c.dst_db_local_path.clone()),
+                    status: RenameItemStatus::Failed,
+                    two_phase: false,
+                    detail: Some(format!(
+                        "DB relink failed: '{}' is not a regular file",
+                        c.dst_full.display()
+                    )),
+                });
+                continue;
+            }
+            Err(e) => {
+                result_items.push(RenameItem {
+                    media_id: c.media_id,
+                    bv_id: c.bv_id.clone(),
+                    cid: c.cid,
+                    page: Some(c.page),
+                    old_path: Some(c.src_display.clone()),
+                    new_path: Some(c.dst_db_local_path.clone()),
+                    status: RenameItemStatus::Failed,
+                    two_phase: false,
+                    detail: Some(format!(
+                        "DB relink failed: could not inspect '{}': {e}",
+                        c.dst_full.display()
+                    )),
+                });
+                continue;
+            }
+        };
         let db_res = match &c.db_target {
             DbUpdateTarget::TrackedPage { cid } => {
                 ctx.db
@@ -2415,18 +3446,24 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                     )
                     .await
             }
-            DbUpdateTarget::BackfillLegacyPage { cid, page, part } => {
-                ctx.db
-                    .mark_page_completed(
-                        c.media_id,
-                        *cid,
-                        *page,
-                        part.clone(),
-                        c.dst_db_local_path.clone(),
-                        size,
-                        inode,
-                    )
-                    .await
+            DbUpdateTarget::BackfillLegacyPage {
+                cid,
+                page,
+                part,
+                plan: bf_plan,
+            } => {
+                persist_legacy_backfill_page_tx(
+                    &ctx.db,
+                    c.media_id,
+                    *cid,
+                    *page,
+                    part,
+                    c.dst_db_local_path.clone(),
+                    size,
+                    inode,
+                    bf_plan,
+                )
+                .await
             }
             DbUpdateTarget::LegacyOfflineOnly => Ok(()),
         };
@@ -2470,44 +3507,148 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
             match step {
                 PlanStep::StageToTemp { idx, temp_path } => {
                     let c = &plan.candidates[*idx];
-                    match move_file_safe(&c.src_full, temp_path) {
-                        Ok(outcome) => {
-                            let (sz, ino) = file_size_and_inode(temp_path);
-                            let tmp_rel = relative_local_path(&output_dir, temp_path);
+                    match stage_file_to_unique_temp(&c.src_full, temp_path) {
+                        Ok((actual_temp_path, outcome)) => {
+                            let meta_res = verified_file_size_and_inode(&actual_temp_path);
+                            let (sz, ino) = match meta_res {
+                                Ok(pair) => pair,
+                                Err(meta_err) => {
+                                    let rollback_note = match &outcome {
+                                        MoveOutcome::CrossDevicePendingUnlink(_) => {
+                                            let _ = std::fs::remove_file(&actual_temp_path);
+                                            "original source left untouched".to_owned()
+                                        }
+                                        MoveOutcome::Renamed => {
+                                            if std::fs::symlink_metadata(&c.src_full).is_err()
+                                                && move_file_safe(&actual_temp_path, &c.src_full)
+                                                    .is_ok()
+                                            {
+                                                format!("rolled back to '{}'", c.src_display)
+                                            } else {
+                                                format!(
+                                                    "staged file preserved at '{}'",
+                                                    relative_local_path(
+                                                        &output_dir,
+                                                        &actual_temp_path
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    };
+                                    result_items.push(RenameItem {
+                                        media_id: c.media_id,
+                                        bv_id: c.bv_id.clone(),
+                                        cid: c.cid,
+                                        page: Some(c.page),
+                                        old_path: Some(c.src_display.clone()),
+                                        new_path: Some(c.dst_db_local_path.clone()),
+                                        status: RenameItemStatus::Failed,
+                                        two_phase: true,
+                                        detail: Some(format!(
+                                            "2-phase stage metadata verification failed ({rollback_note}): {meta_err:#}"
+                                        )),
+                                    });
+                                    aborted_at = Some(step_pos);
+                                    break;
+                                }
+                            };
+
+                            let tmp_rel = relative_local_path(&output_dir, &actual_temp_path);
                             let db_stage_res = match &c.db_target {
                                 DbUpdateTarget::TrackedPage { cid } => {
                                     ctx.db
                                         .update_page_local_path(c.media_id, *cid, tmp_rel, sz, ino)
                                         .await
                                 }
-                                DbUpdateTarget::BackfillLegacyPage { cid, page, part } => {
-                                    ctx.db
-                                        .mark_page_completed(
-                                            c.media_id,
-                                            *cid,
-                                            *page,
-                                            part.clone(),
-                                            tmp_rel,
-                                            sz,
-                                            ino,
-                                        )
-                                        .await
+                                DbUpdateTarget::BackfillLegacyPage {
+                                    cid,
+                                    page,
+                                    part,
+                                    plan: bf_plan,
+                                } => {
+                                    persist_legacy_backfill_page_tx(
+                                        &ctx.db, c.media_id, *cid, *page, part, tmp_rel, sz, ino,
+                                        bf_plan,
+                                    )
+                                    .await
                                 }
                                 DbUpdateTarget::LegacyOfflineOnly => Ok(()),
                             };
+
+                            // F6: if DB persistence fails on StageToTemp, immediately abort the
+                            // cycle (NEVER run `B -> A_orig`!) and attempt best-effort rollback.
                             if let Err(e) = db_stage_res {
                                 warn!(
                                     media_id = c.media_id,
                                     cid = ?c.cid,
-                                    "Staged '{}' to temp '{}' but failed recording temp path in DB: {e:#}",
+                                    "Staged '{}' to temp '{}' but failed recording temp path in DB; aborting cycle: {e:#}",
                                     c.src_display,
-                                    temp_path.display()
+                                    actual_temp_path.display()
                                 );
+                                let rollback_note = match &outcome {
+                                    MoveOutcome::CrossDevicePendingUnlink(_) => {
+                                        let _ = std::fs::remove_file(&actual_temp_path);
+                                        "original source left untouched".to_owned()
+                                    }
+                                    MoveOutcome::Renamed => {
+                                        if std::fs::symlink_metadata(&c.src_full).is_err()
+                                            && move_file_safe(&actual_temp_path, &c.src_full)
+                                                .is_ok()
+                                        {
+                                            format!("rolled back to '{}'", c.src_display)
+                                        } else {
+                                            format!(
+                                                "staged file preserved at '{}'",
+                                                relative_local_path(&output_dir, &actual_temp_path)
+                                            )
+                                        }
+                                    }
+                                };
+                                result_items.push(RenameItem {
+                                    media_id: c.media_id,
+                                    bv_id: c.bv_id.clone(),
+                                    cid: c.cid,
+                                    page: Some(c.page),
+                                    old_path: Some(c.src_display.clone()),
+                                    new_path: Some(c.dst_db_local_path.clone()),
+                                    status: RenameItemStatus::Failed,
+                                    two_phase: true,
+                                    detail: Some(format!(
+                                        "2-phase stage DB update failed ({rollback_note}): {e:#}"
+                                    )),
+                                });
+                                aborted_at = Some(step_pos);
+                                break;
                             }
-                            if let MoveOutcome::CrossDevicePendingUnlink(old) = outcome {
-                                let _ = std::fs::remove_file(old);
+
+                            if let MoveOutcome::CrossDevicePendingUnlink(pending) = outcome
+                                && let Err(unlink_err) =
+                                    unlink_verified_cross_device_source(&pending)
+                            {
+                                warn!(
+                                    media_id = c.media_id,
+                                    cid = ?c.cid,
+                                    "Cross-device stage unlink failed for '{}': {unlink_err:#}",
+                                    c.src_display
+                                );
+                                result_items.push(RenameItem {
+                                    media_id: c.media_id,
+                                    bv_id: c.bv_id.clone(),
+                                    cid: c.cid,
+                                    page: Some(c.page),
+                                    old_path: Some(c.src_display.clone()),
+                                    new_path: Some(c.dst_db_local_path.clone()),
+                                    status: RenameItemStatus::Failed,
+                                    two_phase: true,
+                                    detail: Some(format!(
+                                        "2-phase stage copied to '{}' and updated DB, but removing original source failed (cycle aborted): {unlink_err:#}",
+                                        relative_local_path(&output_dir, &actual_temp_path)
+                                    )),
+                                });
+                                aborted_at = Some(step_pos);
+                                break;
                             }
-                            staged_breaker = Some((*idx, temp_path.clone()));
+                            staged_breaker = Some((*idx, actual_temp_path));
                         }
                         Err(e) => {
                             result_items.push(RenameItem {
@@ -2533,26 +3674,37 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                             .await;
                     let is_err = res.status == RenameItemStatus::Failed;
                     result_items.push(res);
-                    if is_err && staged_breaker.is_some() {
-                        // A step inside a cycle failed; stop remaining dependent steps in this
-                        // cycle while keeping the staged breaker file safely on disk & in DB!
+                    if is_err {
+                        // F6: abort ALL remaining dependent steps in this chain or cycle on ANY
+                        // disk or SQLite failure!
                         aborted_at = Some(step_pos);
                         break;
                     }
                 }
                 PlanStep::FinalizeFromTemp { idx, temp_path } => {
                     let c = &plan.candidates[*idx];
+                    let actual_tmp = staged_breaker
+                        .as_ref()
+                        .filter(|(b_idx, _)| b_idx == idx)
+                        .map(|(_, p)| p.as_path())
+                        .unwrap_or(temp_path.as_path());
                     let res =
-                        apply_single_move_and_db(ctx, c, temp_path, true, &mut vacated_dirs).await;
+                        apply_single_move_and_db(ctx, c, actual_tmp, true, &mut vacated_dirs).await;
+                    let is_err = res.status == RenameItemStatus::Failed;
                     result_items.push(res);
                     staged_breaker = None;
+                    if is_err {
+                        aborted_at = Some(step_pos);
+                        break;
+                    }
                 }
             }
         }
 
         if let Some(fail_pos) = aborted_at {
-            // Mark every remaining unexecuted step in the aborted cycle as Failed so no node is
-            // silently omitted or double-reported.
+            // Mark every remaining unexecuted step in the aborted chain/cycle as Failed so no node
+            // is silently omitted or double-reported.
+            let was_cycle = staged_breaker.is_some();
             for rem_step in &unit[fail_pos + 1..] {
                 match rem_step {
                     PlanStep::Direct(rem_idx) => {
@@ -2566,14 +3718,34 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                             new_path: Some(c.dst_db_local_path.clone()),
                             status: RenameItemStatus::Failed,
                             two_phase: false,
-                            detail: Some(
+                            detail: Some(if was_cycle {
                                 "cycle aborted after an earlier step in this rename cycle failed"
+                                    .to_owned()
+                            } else {
+                                "dependent move aborted after an upstream move in this rename unit failed"
+                                    .to_owned()
+                            }),
+                        });
+                    }
+                    PlanStep::StageToTemp { idx, .. } => {
+                        let c = &plan.candidates[*idx];
+                        result_items.push(RenameItem {
+                            media_id: c.media_id,
+                            bv_id: c.bv_id.clone(),
+                            cid: c.cid,
+                            page: Some(c.page),
+                            old_path: Some(c.src_display.clone()),
+                            new_path: Some(c.dst_db_local_path.clone()),
+                            status: RenameItemStatus::Failed,
+                            two_phase: true,
+                            detail: Some(
+                                "dependent 2-phase move aborted after an upstream move failed"
                                     .to_owned(),
                             ),
                         });
                     }
                     PlanStep::FinalizeFromTemp { idx, temp_path } => {
-                        if let Some((breaker_idx, _)) = staged_breaker
+                        if let Some((breaker_idx, ref actual_tmp)) = staged_breaker
                             && breaker_idx == *idx
                         {
                             let c = &plan.candidates[*idx];
@@ -2588,12 +3760,13 @@ pub async fn rename_with_report(ctx: &AppContext, opts: RenameOptions) -> AppRes
                                 two_phase: true,
                                 detail: Some(format!(
                                     "cycle aborted after staging; file preserved safely at '{}'",
-                                    relative_local_path(&output_dir, temp_path)
+                                    relative_local_path(&output_dir, actual_tmp)
                                 )),
                             });
+                        } else {
+                            let _ = temp_path;
                         }
                     }
-                    PlanStep::StageToTemp { .. } => {}
                 }
             }
         }
@@ -2686,30 +3859,56 @@ async fn apply_single_move_and_db(
                 new_path: Some(c.dst_db_local_path.clone()),
                 status: RenameItemStatus::Failed,
                 two_phase,
-                detail: Some(format!("{e:#}")),
+                detail: Some(format!("{:#}", e.into_anyhow())),
             };
         }
     };
 
-    let (size, inode) = file_size_and_inode(&c.dst_full);
+    // F30: fail cleanly if post-move destination metadata inspection fails instead of recording
+    // `(None, None)` while reporting `Renamed`.
+    let (size, inode) = match verified_file_size_and_inode(&c.dst_full) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return RenameItem {
+                media_id: c.media_id,
+                bv_id: c.bv_id.clone(),
+                cid: c.cid,
+                page: Some(c.page),
+                old_path: Some(c.src_display.clone()),
+                new_path: Some(c.dst_db_local_path.clone()),
+                status: RenameItemStatus::Failed,
+                two_phase,
+                detail: Some(format!(
+                    "File moved on disk, but post-move destination verification failed: {e:#}"
+                )),
+            };
+        }
+    };
+
     let db_res = match &c.db_target {
         DbUpdateTarget::TrackedPage { cid } => {
             ctx.db
                 .update_page_local_path(c.media_id, *cid, c.dst_db_local_path.clone(), size, inode)
                 .await
         }
-        DbUpdateTarget::BackfillLegacyPage { cid, page, part } => {
-            ctx.db
-                .mark_page_completed(
-                    c.media_id,
-                    *cid,
-                    *page,
-                    part.clone(),
-                    c.dst_db_local_path.clone(),
-                    size,
-                    inode,
-                )
-                .await
+        DbUpdateTarget::BackfillLegacyPage {
+            cid,
+            page,
+            part,
+            plan: bf_plan,
+        } => {
+            persist_legacy_backfill_page_tx(
+                &ctx.db,
+                c.media_id,
+                *cid,
+                *page,
+                part,
+                c.dst_db_local_path.clone(),
+                size,
+                inode,
+                bf_plan,
+            )
+            .await
         }
         DbUpdateTarget::LegacyOfflineOnly => Ok(()),
     };
@@ -2730,8 +3929,32 @@ async fn apply_single_move_and_db(
         };
     }
 
-    if let MoveOutcome::CrossDevicePendingUnlink(old_src) = move_outcome {
-        let _ = std::fs::remove_file(old_src);
+    // F4: verify source identity before unlinking after EXDEV copy, and surface any unlink error
+    // as a recoverable partial failure rather than claiming silent success.
+    if let MoveOutcome::CrossDevicePendingUnlink(pending) = move_outcome
+        && let Err(unlink_err) = unlink_verified_cross_device_source(&pending)
+    {
+        warn!(
+            media_id = c.media_id,
+            cid = ?c.cid,
+            "Copied '{}' -> '{}' and updated DB, but removing original source failed: {unlink_err:#}",
+            c.src_display,
+            c.dst_db_local_path
+        );
+        return RenameItem {
+            media_id: c.media_id,
+            bv_id: c.bv_id.clone(),
+            cid: c.cid,
+            page: Some(c.page),
+            old_path: Some(c.src_display.clone()),
+            new_path: Some(c.dst_db_local_path.clone()),
+            status: RenameItemStatus::Failed,
+            two_phase,
+            detail: Some(format!(
+                "Copied to '{}' and updated DB, but removing original source failed (duplicate copy remains): {unlink_err:#}",
+                c.dst_db_local_path
+            )),
+        };
     }
 
     if c.src_full.parent() != c.dst_full.parent()
@@ -2811,13 +4034,14 @@ pub async fn rename(ctx: &AppContext, opts: RenameOptions) -> AppResult<()> {
 
     if dry_run {
         info!(
-            "[dry-run] Rename plan (style={}): {} planned, {} relink-only, {} unchanged, {} conflict, {} missing, {} ambiguous, {} legacy-ambiguous{}.",
+            "[dry-run] Rename plan (style={}): {} planned, {} relink-only, {} unchanged, {} conflict, {} missing, {} unverified, {} ambiguous, {} legacy-ambiguous{}.",
             report.target_style,
             report.planned,
             report.relinked_only,
             report.unchanged,
             report.skipped_conflict,
             report.skipped_missing,
+            report.skipped_unverified,
             report.skipped_ambiguous,
             report.skipped_legacy_ambiguous,
             if report.fetch_errors > 0 {
@@ -2830,13 +4054,14 @@ pub async fn rename(ctx: &AppContext, opts: RenameOptions) -> AppResult<()> {
     }
 
     info!(
-        "Rename finished (style={}): {} renamed, {} relinked, {} unchanged, {} conflict, {} missing, {} ambiguous, {} failed{}{}.",
+        "Rename finished (style={}): {} renamed, {} relinked, {} unchanged, {} conflict, {} missing, {} unverified, {} ambiguous, {} failed{}{}.",
         report.target_style,
         report.renamed,
         report.relinked_only,
         report.unchanged,
         report.skipped_conflict,
         report.skipped_missing,
+        report.skipped_unverified,
         report.skipped_ambiguous + report.skipped_legacy_ambiguous,
         report.failed,
         if report.fetch_errors > 0 {
@@ -2853,10 +4078,11 @@ pub async fn rename(ctx: &AppContext, opts: RenameOptions) -> AppResult<()> {
 
     if report.has_partial_issues() && !ignore_errors {
         return Err(AppError::partial(anyhow!(
-            "Rename finished with partial skips/failures (renamed={}, conflict={}, missing={}, ambiguous={}, failed={}, fetch_errors={}).",
+            "Rename finished with partial skips/failures (renamed={}, conflict={}, missing={}, unverified={}, ambiguous={}, failed={}, fetch_errors={}).",
             report.renamed,
             report.skipped_conflict,
             report.skipped_missing,
+            report.skipped_unverified,
             report.skipped_ambiguous + report.skipped_legacy_ambiguous,
             report.failed,
             report.fetch_errors,
@@ -3354,7 +4580,7 @@ mod tests {
             is_case_only: false,
         };
 
-        // Chain: A -> B, B -> C (no temp files; B->C executes BEFORE A->B)
+        // Chain: A -> B, B -> C (no temp files; grouped into 1 ordered unit where B->C executes BEFORE A->B)
         let chain_plan = build_rename_plan_with_case_sensitivity(
             &out_dir,
             FilenameStyle::Readable,
@@ -3364,9 +4590,10 @@ mod tests {
             false,
         );
         assert!(chain_plan.two_phase_indices.is_empty());
-        assert_eq!(chain_plan.units.len(), 2);
+        assert_eq!(chain_plan.units.len(), 1);
+        assert_eq!(chain_plan.units[0].len(), 2);
         assert!(matches!(chain_plan.units[0][0], PlanStep::Direct(1))); // b -> c first
-        assert!(matches!(chain_plan.units[1][0], PlanStep::Direct(0))); // a -> b second
+        assert!(matches!(chain_plan.units[0][1], PlanStep::Direct(0))); // a -> b second
 
         // 2-cycle: A <-> B (1 atomic 3-step unit with `.fav-ren-*.m4a` preserving `.m4a` ext!)
         let cycle_plan = build_rename_plan_with_case_sensitivity(
@@ -4169,5 +5396,899 @@ mod tests {
             })
             .collect();
         assert!(probes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_literal_backslash_filename_and_canonical_prune_never_escape_output_dir() {
+        let (tmp, out_dir, ctx) = seed_workspace_db().await;
+        add_completed_media(&ctx, 10, 170_001, "BV17x411w7KC", "Demo", Some(100)).await;
+
+        // Reproduces F1: existing `x/` subdir + external `sibling/Demo [BV17x411w7KC].mp4` +
+        // literal Unix filename `x\..\..\sibling\Demo [BV17x411w7KC].mp4` inside `output_dir`.
+        std::fs::create_dir_all(out_dir.join("x")).unwrap();
+        let sibling_dir = tmp.path().join("sibling");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let external_file = sibling_dir.join("Demo [BV17x411w7KC].mp4");
+        std::fs::write(&external_file, b"external-do-not-touch").unwrap();
+
+        let literal_name = r"x\..\..\sibling\Demo [BV17x411w7KC].mp4";
+        let literal_file = out_dir.join(literal_name);
+        std::fs::write(&literal_file, b"internal-literal-backslash").unwrap();
+        // Tracked page with stale path so reconcile relocates via native `new_full_path`!
+        ctx.db
+            .mark_page_completed(
+                170_001,
+                1001,
+                1,
+                "".to_owned(),
+                "170001-Demo.mp4".to_owned(),
+                Some(26),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let rep = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                subdirs: SubdirPolicy::Flatten,
+                output_dir: Some(out_dir.clone()),
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.renamed, 1);
+        assert!(!literal_file.exists());
+        assert_eq!(
+            std::fs::read(out_dir.join("影视飓风 - Demo [BV17x411w7KC].mp4")).unwrap(),
+            b"internal-literal-backslash"
+        );
+        // External sibling file MUST remain untouched!
+        assert_eq!(
+            std::fs::read(&external_file).unwrap(),
+            b"external-do-not-touch"
+        );
+
+        // Verify `prune_vacated_empty_dirs` rejects both symlinked dirs pointing outside
+        // `output_dir` AND lexical `..` escape paths!
+        let ext_empty_1 = tmp.path().join("ext_empty_symlink_target");
+        let ext_empty_2 = tmp.path().join("ext_empty_lexical");
+        std::fs::create_dir_all(&ext_empty_1).unwrap();
+        std::fs::create_dir_all(&ext_empty_2).unwrap();
+        let sym_inside = out_dir.join("symlink_escape");
+        std::os::unix::fs::symlink(&ext_empty_1, &sym_inside).unwrap();
+        let lexical_escape = out_dir
+            .join("x")
+            .join("..")
+            .join("..")
+            .join("ext_empty_lexical");
+
+        let mut vacated = BTreeSet::new();
+        vacated.insert(sym_inside.clone());
+        vacated.insert(lexical_escape);
+        let pruned = prune_vacated_empty_dirs(&out_dir, &vacated);
+        assert_eq!(pruned, 0);
+        assert!(
+            ext_empty_1.is_dir(),
+            "external symlink target must NOT be pruned"
+        );
+        assert!(
+            ext_empty_2.is_dir(),
+            "lexical traversal target must NOT be pruned"
+        );
+        assert!(std::fs::symlink_metadata(&sym_inside).is_ok());
+    }
+
+    #[test]
+    fn move_file_safe_refuses_overwrite_and_stage_retries_collision_without_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mp4");
+        let dst = tmp.path().join("dst.mp4");
+        std::fs::write(&src, b"source-bytes").unwrap();
+        std::fs::write(&dst, b"existing-dst-bytes").unwrap();
+
+        // F2: atomic hard_link refuses overwrite with `AlreadyExists`, leaving both intact.
+        let err = move_file_safe(&src, &dst).unwrap_err();
+        assert!(matches!(err, MoveError::AlreadyExists(_)));
+        assert_eq!(std::fs::read(&src).unwrap(), b"source-bytes");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing-dst-bytes");
+
+        // F2: `stage_file_to_unique_temp` retries cleanly on concurrent collision without clobbering
+        // pre-existing `.fav-ren-*` file!
+        let colliding_stage = tmp.path().join(".fav-ren-99999-0.mp4");
+        std::fs::write(&colliding_stage, b"other-process-staged-video").unwrap();
+        let (actual_tmp, outcome) = stage_file_to_unique_temp(&src, &colliding_stage).unwrap();
+        assert!(matches!(outcome, MoveOutcome::Renamed));
+        assert_ne!(actual_tmp, colliding_stage);
+        assert!(!src.exists());
+        assert_eq!(
+            std::fs::read(&colliding_stage).unwrap(),
+            b"other-process-staged-video"
+        );
+        assert_eq!(std::fs::read(&actual_tmp).unwrap(), b"source-bytes");
+    }
+
+    #[test]
+    fn exdev_copy_uses_part_staging_preserves_colliding_files_and_verifies_source_identity() {
+        use crate::reconcile::{MediaClass, classify_media_extension};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source.mp4");
+        let dst = tmp.path().join("dest.mp4");
+        std::fs::write(&src, b"video-payload-12345").unwrap();
+
+        // F5: `.part` staging files are excluded by `DiskIndex::scan` (`MediaClass::NonMedia`).
+        assert_eq!(
+            classify_media_extension(Path::new(".fav-ren-copy-123-0.part")),
+            MediaClass::NonMedia
+        );
+
+        // F3: pre-create the NEXT `.fav-ren-copy-{pid}-{seq}.part` path to force an `AlreadyExists`
+        // collision and verify it is NOT deleted and copy retries to the next sequence number!
+        let pid = std::process::id();
+        let peek_seq = RENAME_TEMP_COUNTER.load(Ordering::Relaxed);
+        let pre_existing_part = tmp
+            .path()
+            .join(format!(".fav-ren-copy-{pid}-{peek_seq}.part"));
+        std::fs::write(&pre_existing_part, b"pre-existing-do-not-delete").unwrap();
+
+        let src_meta = std::fs::symlink_metadata(&src).unwrap();
+        let pending = copy_file_cross_device_safe(&src, &dst, &src_meta).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"video-payload-12345");
+        assert_eq!(
+            std::fs::read(&pre_existing_part).unwrap(),
+            b"pre-existing-do-not-delete",
+            "F3: colliding pre-existing .part file MUST NOT be deleted"
+        );
+
+        // F3: open failure (src removed before copy) MUST NOT delete any pre-existing `.part` file.
+        let missing_src = tmp.path().join("gone.mp4");
+        let err_open =
+            copy_file_cross_device_safe(&missing_src, &tmp.path().join("d2.mp4"), &src_meta)
+                .unwrap_err();
+        assert!(matches!(err_open, MoveError::Other(_)));
+        assert_eq!(
+            std::fs::read(&pre_existing_part).unwrap(),
+            b"pre-existing-do-not-delete"
+        );
+
+        // F2/F5: copying onto an existing `dst` fails with `AlreadyExists` and leaves 0 new `.part` leftovers.
+        let err_exists = copy_file_cross_device_safe(&src, &dst, &src_meta).unwrap_err();
+        assert!(matches!(err_exists, MoveError::AlreadyExists(_)));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"video-payload-12345");
+        let remaining_parts: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert_eq!(remaining_parts.len(), 1);
+        assert_eq!(remaining_parts[0].path(), pre_existing_part);
+
+        // F4: if `src` is replaced by a different file (new inode) before unlink, refuse to delete
+        // the replacement file and surface an error!
+        #[cfg(unix)]
+        {
+            let replacement_tmp = tmp.path().join("replacement.tmp");
+            std::fs::write(&replacement_tmp, b"brand-new-replacement-file").unwrap();
+            std::fs::rename(&replacement_tmp, &src).unwrap();
+            let err_replaced = unlink_verified_cross_device_source(&pending).unwrap_err();
+            assert!(
+                err_replaced.to_string().contains("identity changed"),
+                "unexpected error: {err_replaced:#}"
+            );
+            assert_eq!(
+                std::fs::read(&src).unwrap(),
+                b"brand-new-replacement-file",
+                "F4: replacement file at old_src must NOT be deleted!"
+            );
+        }
+
+        // F4: missing source surfaces an error instead of silently succeeding.
+        std::fs::remove_file(&src).unwrap();
+        let err_missing = unlink_verified_cross_device_source(&pending).unwrap_err();
+        assert!(err_missing.to_string().contains("disappeared"));
+    }
+
+    #[tokio::test]
+    async fn chain_and_cycle_db_persistence_failures_abort_dependents_and_rollback_staged() {
+        use sea_orm::{ConnectionTrait as _, DatabaseBackend, Statement};
+
+        // 1. Dependency chain `B -> C`, `A -> B`: inject SQLite failure on `B`'s DB update (cid 2001)
+        //    and verify downstream `A -> B` (cid 1001) is IMMEDIATELY aborted as `Failed` without
+        //    moving `A` on disk!
+        {
+            let (_tmp, out_dir, ctx) = seed_workspace_db().await;
+            add_completed_media(&ctx, 10, 170_001, "BV17x411w7KC", "Alpha", Some(100)).await;
+            add_completed_media(&ctx, 10, 455_017_605, "BV1Q541167Qg", "Beta", Some(100)).await;
+
+            let old_a = out_dir.join("old_a.mp4");
+            let alpha_path = out_dir.join("影视飓风 - Alpha [BV17x411w7KC].mp4");
+            let beta_path = out_dir.join("影视飓风 - Beta [BV1Q541167Qg].mp4");
+            std::fs::write(&old_a, b"payload-a").unwrap();
+            std::fs::write(&alpha_path, b"payload-b").unwrap();
+            let (sa, ia) = file_size_and_inode(&old_a);
+            let (sb, ib) = file_size_and_inode(&alpha_path);
+            ctx.db
+                .mark_page_completed(
+                    170_001,
+                    1001,
+                    1,
+                    "".to_owned(),
+                    "old_a.mp4".to_owned(),
+                    sa,
+                    ia,
+                )
+                .await
+                .unwrap();
+            ctx.db
+                .mark_page_completed(
+                    455_017_605,
+                    2001,
+                    1,
+                    "".to_owned(),
+                    "影视飓风 - Alpha [BV17x411w7KC].mp4".to_owned(),
+                    sb,
+                    ib,
+                )
+                .await
+                .unwrap();
+
+            ctx.db
+                .conn
+                .execute(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "CREATE TRIGGER fail_cid_2001 BEFORE UPDATE ON media_page \
+                     WHEN NEW.cid = 2001 BEGIN SELECT RAISE(ABORT, 'injected chain DB failure'); END;",
+                ))
+                .await
+                .unwrap();
+
+            let rep = rename_with_report(
+                &ctx,
+                RenameOptions {
+                    style: Some(FilenameStyle::Readable),
+                    output_dir: Some(out_dir.clone()),
+                    apply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(rep.renamed, 0);
+            assert_eq!(rep.failed, 2);
+            // Downstream `A` MUST NOT have moved into `alpha_path`!
+            assert_eq!(std::fs::read(&old_a).unwrap(), b"payload-a");
+            assert!(!alpha_path.exists());
+            assert_eq!(std::fs::read(&beta_path).unwrap(), b"payload-b");
+            let a_item = rep.items.iter().find(|i| i.cid == Some(1001)).unwrap();
+            assert_eq!(a_item.status, RenameItemStatus::Failed);
+            assert!(
+                a_item
+                    .detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("upstream move"),
+                "expected upstream abort detail, got: {:?}",
+                a_item.detail
+            );
+        }
+
+        // 2. 2-cycle `A <-> B`: inject SQLite failure on `StageToTemp` of `A` (cid 1001) -> MUST
+        //    immediately abort the cycle (NEVER execute `B -> A_orig`!), roll back `tmp -> A_orig`,
+        //    and mark BOTH `A` and `B` as `Failed`!
+        {
+            let (_tmp, out_dir, ctx) = seed_workspace_db().await;
+            add_completed_media(&ctx, 10, 170_001, "BV17x411w7KC", "Alpha", Some(100)).await;
+            add_completed_media(&ctx, 10, 455_017_605, "BV1Q541167Qg", "Beta", Some(100)).await;
+
+            let alpha_path = out_dir.join("影视飓风 - Alpha [BV17x411w7KC].mp4");
+            let beta_path = out_dir.join("影视飓风 - Beta [BV1Q541167Qg].mp4");
+            // Media 170001 (A) currently lives at `beta_path`; Media 455017605 (B) lives at `alpha_path`.
+            std::fs::write(&beta_path, b"payload-alpha").unwrap();
+            std::fs::write(&alpha_path, b"payload-beta").unwrap();
+            let (s1, i1) = file_size_and_inode(&beta_path);
+            let (s2, i2) = file_size_and_inode(&alpha_path);
+            ctx.db
+                .mark_page_completed(
+                    170_001,
+                    1001,
+                    1,
+                    "".to_owned(),
+                    "影视飓风 - Beta [BV1Q541167Qg].mp4".to_owned(),
+                    s1,
+                    i1,
+                )
+                .await
+                .unwrap();
+            ctx.db
+                .mark_page_completed(
+                    455_017_605,
+                    2001,
+                    1,
+                    "".to_owned(),
+                    "影视飓风 - Alpha [BV17x411w7KC].mp4".to_owned(),
+                    s2,
+                    i2,
+                )
+                .await
+                .unwrap();
+
+            ctx.db
+                .conn
+                .execute(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "CREATE TRIGGER fail_stage_1001 BEFORE UPDATE ON media_page \
+                     WHEN NEW.cid = 1001 BEGIN SELECT RAISE(ABORT, 'injected stage DB failure'); END;",
+                ))
+                .await
+                .unwrap();
+
+            let rep = rename_with_report(
+                &ctx,
+                RenameOptions {
+                    style: Some(FilenameStyle::Readable),
+                    output_dir: Some(out_dir.clone()),
+                    apply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(rep.renamed, 0);
+            assert_eq!(rep.failed, 2);
+            // `A` was rolled back to `beta_path`, `B` never moved out of `alpha_path`, 0 temp files left!
+            assert_eq!(std::fs::read(&beta_path).unwrap(), b"payload-alpha");
+            assert_eq!(std::fs::read(&alpha_path).unwrap(), b"payload-beta");
+            let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".fav-ren-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "expected rollback to leave 0 .fav-ren-* files"
+            );
+            let a_item = rep.items.iter().find(|i| i.cid == Some(1001)).unwrap();
+            assert!(
+                a_item
+                    .detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("rolled back"),
+                "expected rollback detail, got: {:?}",
+                a_item.detail
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_recorded_path_refuses_move_with_and_without_recheck() {
+        let (_tmp, out_dir, ctx) = seed_workspace_db().await;
+        // Active media 170001 (in-scope) AND inactive media 2 (out-of-scope) both point to `shared.mp4`!
+        add_completed_media(&ctx, 10, 170_001, "BV17x411w7KC", "InScope", Some(100)).await;
+        add_completed_media(&ctx, 20, 2, "BV1xx411c7mD", "OutOfScope", Some(100)).await;
+
+        let shared = out_dir.join("shared.mp4");
+        std::fs::write(&shared, b"shared-payload").unwrap();
+        let (sz, ino) = file_size_and_inode(&shared);
+        ctx.db
+            .mark_page_completed(
+                170_001,
+                1001,
+                1,
+                "".to_owned(),
+                "shared.mp4".to_owned(),
+                sz,
+                ino,
+            )
+            .await
+            .unwrap();
+        ctx.db
+            .mark_page_completed(2, 3001, 1, "".to_owned(), "shared.mp4".to_owned(), sz, ino)
+            .await
+            .unwrap();
+
+        for recheck in [true, false] {
+            let rep = rename_with_report(
+                &ctx,
+                RenameOptions {
+                    style: Some(FilenameStyle::Readable),
+                    recheck,
+                    output_dir: Some(out_dir.clone()),
+                    apply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                rep.renamed, 0,
+                "recheck={recheck} must NOT move shared file"
+            );
+            assert_eq!(rep.skipped_ambiguous, 1, "recheck={recheck}");
+            assert!(
+                shared.is_file(),
+                "shared file must stay untouched (recheck={recheck})"
+            );
+            assert!(
+                rep.items[0]
+                    .detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("DuplicateRecordedPath"),
+                "expected DuplicateRecordedPath detail, got: {:?}",
+                rep.items[0].detail
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_capped_unverified_pages_and_legacy_report_skipped_unverified_not_missing() {
+        let (_tmp, out_dir, ctx) = seed_workspace_db().await;
+        add_completed_media(
+            &ctx,
+            10,
+            170_001,
+            "BV17x411w7KC",
+            "CappedTracked",
+            Some(100),
+        )
+        .await;
+        add_completed_media(
+            &ctx,
+            10,
+            455_017_605,
+            "BV1Q541167Qg",
+            "CappedLegacy",
+            Some(100),
+        )
+        .await;
+
+        // Create 135 unrelated `.mp4` files (exceeding default `max_tag_probes = 128`) so Layer 4
+        // hits the probe cap!
+        for i in 0..135 {
+            std::fs::write(out_dir.join(format!("unrelated_{i:03}.mp4")), b"noise").unwrap();
+        }
+        // Create two relocated files whose filenames have NO IDs and sort AFTER the first 128
+        // unrelated files, carrying valid `fav:aid;cid` tags.
+        let tracked_hidden = out_dir.join("zzz_mystery_a.mp4");
+        let tracked_payload = format!("mock-mp4\n{}\n", format_comment_tag(170_001, 1001));
+        std::fs::write(&tracked_hidden, tracked_payload.as_bytes()).unwrap();
+        ctx.db
+            .mark_page_completed(
+                170_001,
+                1001,
+                1,
+                "".to_owned(),
+                "170001-CappedTracked.mp4".to_owned(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let legacy_hidden = out_dir.join("zzz_mystery_b.mp4");
+        let legacy_payload = format!("mock-mp4\n{}\n", format_comment_tag(455_017_605, 2001));
+        std::fs::write(&legacy_hidden, legacy_payload.as_bytes()).unwrap();
+
+        // 1. Default (non-deep): probe cap is hit -> BOTH tracked page and legacy media reported as
+        //    `SkippedUnverified` with `--deep` advice, NEVER as `SkippedMissing`!
+        let capped = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                deep: false,
+                output_dir: Some(out_dir.clone()),
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            capped.skipped_missing, 0,
+            "capped items must NOT be Missing"
+        );
+        assert_eq!(
+            capped.skipped_unverified, 2,
+            "expected both tracked and legacy items to be SkippedUnverified, got: {capped:?}"
+        );
+        assert!(capped.has_partial_issues());
+        for item in capped
+            .items
+            .iter()
+            .filter(|i| i.status == RenameItemStatus::SkippedUnverified)
+        {
+            assert!(
+                item.detail.as_deref().unwrap_or("").contains("--deep"),
+                "expected --deep advice in detail: {:?}",
+                item.detail
+            );
+        }
+
+        // 2. `--deep`: probes exhaustively and recovers BOTH files cleanly!
+        let deep_rep = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                deep: true,
+                output_dir: Some(out_dir),
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(deep_rep.skipped_unverified, 0);
+        assert_eq!(deep_rep.skipped_missing, 0);
+        assert_eq!(deep_rep.planned, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_distinct_hardlinks_trigger_conflict_policy_not_case_only() {
+        let (_tmp, out_dir, ctx) = seed_workspace_db().await;
+        add_completed_media(&ctx, 10, 170_001, "BV17x411w7KC", "HardlinkVid", Some(100)).await;
+
+        let orig = out_dir.join("170001-HardlinkVid.mp4");
+        let dst = out_dir.join("影视飓风 - HardlinkVid [BV17x411w7KC].mp4");
+        std::fs::write(&orig, b"shared-inode-payload").unwrap();
+        std::fs::hard_link(&orig, &dst).unwrap();
+
+        let (sz, ino) = file_size_and_inode(&orig);
+        ctx.db
+            .mark_page_completed(
+                170_001,
+                1001,
+                1,
+                "".to_owned(),
+                "170001-HardlinkVid.mp4".to_owned(),
+                sz,
+                ino,
+            )
+            .await
+            .unwrap();
+
+        // 1. `--on-conflict fail` MUST abort pre-flight with Runtime error (NOT treat as case-only
+        //    and NOT stage `.fav-ren-*`!).
+        let err = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                on_conflict: ConflictPolicy::Fail,
+                output_dir: Some(out_dir.clone()),
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ExitKind::Runtime);
+        assert!(orig.is_file() && dst.is_file());
+        let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".fav-ren-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // 2. `--on-conflict skip` skips cleanly without moving either hardlink.
+        let rep_skip = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                on_conflict: ConflictPolicy::Skip,
+                output_dir: Some(out_dir.clone()),
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep_skip.renamed, 0);
+        assert_eq!(rep_skip.skipped_conflict, 1);
+        assert!(orig.is_file() && dst.is_file());
+
+        // 3. `--on-conflict suffix` renames `orig` to `... (2).mp4` while preserving `dst`!
+        let rep_suf = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                on_conflict: ConflictPolicy::Suffix,
+                output_dir: Some(out_dir.clone()),
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep_suf.renamed, 1);
+        assert!(!orig.exists());
+        assert!(dst.is_file());
+        assert!(
+            out_dir
+                .join("影视飓风 - HardlinkVid [BV17x411w7KC] (2).mp4")
+                .is_file()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_relative_symlink_is_refused_on_same_device_move() {
+        let (_tmp, out_dir, ctx) = seed_workspace_db().await;
+        add_completed_media(&ctx, 10, 170_001, "BV17x411w7KC", "SymDemo", Some(100)).await;
+
+        let raw_dir = out_dir.join("raw");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        let target_real = raw_dir.join("video.mp4");
+        std::fs::write(&target_real, b"real-video-bytes").unwrap();
+
+        let sym_path = out_dir.join("170001-SymDemo.mp4");
+        std::os::unix::fs::symlink(Path::new("raw/video.mp4"), &sym_path).unwrap();
+        let (sz, ino) = file_size_and_inode(&sym_path);
+        ctx.db
+            .mark_page_completed(
+                170_001,
+                1001,
+                1,
+                "".to_owned(),
+                "170001-SymDemo.mp4".to_owned(),
+                sz,
+                ino,
+            )
+            .await
+            .unwrap();
+
+        // Moving to `by-up` crosses into `影视飓风/` on the same device: MUST refuse the symlink
+        // uniformly rather than moving it into a dangling relative link!
+        let rep = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::ByUp),
+                output_dir: Some(out_dir.clone()),
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.renamed, 0);
+        assert_eq!(rep.failed, 1);
+        assert!(
+            rep.items[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("symlink"),
+            "expected symlink refusal detail, got: {:?}",
+            rep.items[0].detail
+        );
+        // Symlink remains intact and resolvable at its original path, DB untouched!
+        assert!(
+            std::fs::symlink_metadata(&sym_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&sym_path).unwrap(), b"real-video-bytes");
+        assert!(!out_dir.join("影视飓风").exists());
+        assert_eq!(
+            ctx.db.pages_for_media(170_001).await.unwrap()[0]
+                .local_path
+                .as_deref(),
+            Some("170001-SymDemo.mp4")
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_decline_writes_zero_deferred_up_or_expired_account_updates() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Tiny local HTTP mock for `/x/web-interface/nav`, `/x/frontend/finger/spi`, and
+        // `/x/web-interface/wbi/view`: `SESSDATA=expired` returns `-101`, `SESSDATA=ok` returns UP 777.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let is_expired_cookie = req.contains("SESSDATA=expired");
+                    let body = if path.starts_with("/x/web-interface/nav") {
+                        r#"{"code":0,"message":"0","data":{"isLogin":true,"mid":2,"uname":"Bob","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#
+                            .to_owned()
+                    } else if path.starts_with("/x/frontend/finger/spi") {
+                        r#"{"code":0,"message":"0","data":{"b_3":"B3","b_4":"B4"}}"#.to_owned()
+                    } else if path.starts_with("/x/web-interface/wbi/view") {
+                        if is_expired_cookie {
+                            r#"{"code":-101,"message":"not logged in"}"#.to_owned()
+                        } else {
+                            r#"{"code":0,"message":"0","data":{"aid":170001,"bvid":"BV17x411w7KC","title":"MissingFileVid","owner":{"mid":777,"name":"FetchedOwner"},"pages":[{"cid":1001,"page":1,"part":"P1"}]}}"#
+                                .to_owned()
+                        }
+                    } else {
+                        r#"{"code":0,"message":"0","data":{}}"#.to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let out_dir = tmp.path().join("videos");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        // Account 1 returns `-101` (deferred expired update); Account 2 succeeds returning UP 777!
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "ExpiredAcct".to_owned(),
+            cookies: "SESSDATA=expired".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_account(account::Model {
+            account_id: 2,
+            name: "GoodAcct".to_owned(),
+            cookies: "SESSDATA=ok".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 10,
+            name: "ActiveSet".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 10,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+
+        let base_url = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
+        let api_cfg = BiliClientConfig {
+            api_base_url: base_url.clone(),
+            passport_base_url: base_url,
+            connect_timeout: std::time::Duration::from_secs(5),
+            read_timeout: std::time::Duration::from_secs(5),
+            api_request_timeout: std::time::Duration::from_secs(5),
+            max_retries: 0,
+            base_backoff: std::time::Duration::from_millis(5),
+            max_backoff: std::time::Duration::from_millis(10),
+            min_request_interval: std::time::Duration::ZERO,
+            wbi_ttl: std::time::Duration::from_secs(3600),
+        };
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            api_cfg,
+        );
+
+        // Media 170001 has NO UP in DB and its file is MISSING on disk -> 0 file moves, 0 relinks,
+        // yet deferred UP metadata (1) + deferred expired account (1) ARE pending!
+        add_completed_media(&ctx, 10, 170_001, "BV17x411w7KC", "MissingFileVid", None).await;
+        ctx.db
+            .mark_page_completed(
+                170_001,
+                1001,
+                1,
+                "".to_owned(),
+                "170001-MissingFileVid.mp4".to_owned(),
+                Some(123),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1. Declining `[y/N]` MUST be prompted (showing both deferred DB writes!) and write
+        //    NOTHING to SQLite!
+        let seen_prompt = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_prompt_cb = Arc::clone(&seen_prompt);
+        let declined = rename_with_report_inner(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                fetch_missing_meta: true,
+                output_dir: Some(out_dir.clone()),
+                apply: false,
+                dry_run: false,
+                ..Default::default()
+            },
+            Some(Box::new(move |prompt, _preview| {
+                *seen_prompt_cb.lock().unwrap() = Some(prompt.to_owned());
+                Ok(false)
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert!(declined.aborted, "declining prompt must abort");
+        let prompt_str = seen_prompt
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("interactive confirmation MUST be prompted for deferred DB mutations");
+        assert!(
+            prompt_str.contains("1 UP metadata update(s)"),
+            "prompt missing UP update summary: {prompt_str}"
+        );
+        assert!(
+            prompt_str.contains("1 expired account update(s)"),
+            "prompt missing expired account summary: {prompt_str}"
+        );
+        assert!(
+            ctx.db
+                .primary_up_infos_for_media_ids(&[170_001])
+                .await
+                .unwrap()
+                .is_empty(),
+            "declined interactive rename MUST NOT persist fetched UP metadata"
+        );
+        assert_eq!(
+            ctx.db.get_account(1).await.unwrap().state,
+            AccountState::Active.as_str(),
+            "declined interactive rename MUST NOT mark account Expired"
+        );
+
+        // 2. Confirming `[y/N]` DOES persist BOTH deferred DB mutations!
+        let confirmed = rename_with_report_inner(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                fetch_missing_meta: true,
+                output_dir: Some(out_dir),
+                apply: false,
+                dry_run: false,
+                ..Default::default()
+            },
+            Some(Box::new(|_prompt, _preview| Ok(true))),
+        )
+        .await
+        .unwrap();
+        assert!(!confirmed.aborted);
+        let ups = ctx
+            .db
+            .primary_up_infos_for_media_ids(&[170_001])
+            .await
+            .unwrap();
+        assert_eq!(
+            ups.get(&170_001).map(|u| u.name.as_str()),
+            Some("FetchedOwner")
+        );
+        assert_eq!(ups.get(&170_001).map(|u| u.is_owner), Some(true));
+        assert_eq!(
+            ctx.db.get_account(1).await.unwrap().state,
+            AccountState::Expired.as_str()
+        );
+
+        server_task.abort();
     }
 }

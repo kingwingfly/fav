@@ -204,17 +204,17 @@ impl FfmpegMuxer {
         let stdout_fut = async move {
             match stdout {
                 Some(r) => drain_bounded(r, 0).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
         let stderr_fut = async move {
             match stderr {
                 Some(r) => drain_bounded(r, MAX_STDERR_BYTES).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
 
-        let (status, _, stderr_bytes) =
+        let (status, _, (stderr_bytes, _)) =
             tokio::try_join!(child_guard.wait(), stdout_fut, stderr_fut)
                 .context("Error while running ffmpeg subprocess")?;
 
@@ -282,19 +282,19 @@ impl FfmpegMuxer {
             let stdout_fut = async move {
                 match stdout {
                     Some(r) => drain_bounded(r, MAX_PROBE_STDOUT_BYTES).await,
-                    None => Ok(Vec::new()),
+                    None => Ok((Vec::new(), false)),
                 }
             };
             let stderr_fut = async move {
                 match stderr {
                     Some(r) => drain_bounded(r, MAX_STDERR_BYTES).await,
-                    None => Ok(Vec::new()),
+                    None => Ok((Vec::new(), false)),
                 }
             };
             tokio::try_join!(child_guard.wait(), stdout_fut, stderr_fut)
         };
 
-        let (status, stdout_bytes, stderr_bytes) =
+        let (status, (stdout_bytes, _), (stderr_bytes, _)) =
             tokio::time::timeout(self.probe_timeout, probe_fut)
                 .await
                 .map_err(|_| {
@@ -369,6 +369,21 @@ fn select_comment_line(text: &str) -> Option<String> {
         }
     }
     first_non_empty.map(str::to_string)
+}
+
+/// Select a comment line from bounded `ffprobe` stdout. When `truncated` is `true`, discard the
+/// potentially incomplete trailing line (everything after the last `\n`, or the entire buffer if
+/// no newline was captured) so a mid-tag truncation (`cid=1307` -> `cid=13`) can never parse as a
+/// different CID.
+fn select_comment_line_bounded(stdout_bytes: &[u8], truncated: bool) -> Option<String> {
+    let complete_bytes = if truncated {
+        let last_nl = stdout_bytes.iter().rposition(|&b| b == b'\n')?;
+        &stdout_bytes[..last_nl]
+    } else {
+        stdout_bytes
+    };
+    let stdout_text = String::from_utf8_lossy(complete_bytes);
+    select_comment_line(&stdout_text)
 }
 
 /// Pure-Rust bounded ISO-BMFF box reader extracting `moov -> udta -> meta(4B flags) -> ilst -> ©cmt -> data(8B hdr)`
@@ -544,19 +559,19 @@ async fn run_read_comment_tag_with_bin(
         let stdout_fut = async move {
             match stdout {
                 Some(r) => drain_bounded(r, MAX_PROBE_STDOUT_BYTES).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
         let stderr_fut = async move {
             match stderr {
                 Some(r) => drain_bounded(r, MAX_STDERR_BYTES).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
         tokio::try_join!(child_guard.wait(), stdout_fut, stderr_fut)
     };
 
-    let Ok(Ok((status, stdout_bytes, _stderr_bytes))) =
+    let Ok(Ok((status, (stdout_bytes, stdout_truncated), _stderr_bytes))) =
         tokio::time::timeout(timeout, probe_fut).await
     else {
         debug!(
@@ -570,8 +585,7 @@ async fn run_read_comment_tag_with_bin(
         return Ok(None);
     }
 
-    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-    Ok(select_comment_line(&stdout_text))
+    Ok(select_comment_line_bounded(&stdout_bytes, stdout_truncated))
 }
 
 impl Muxer for FfmpegMuxer {
@@ -777,8 +791,9 @@ fn ffmpeg_format_for_output(output: &Path) -> Option<&'static str> {
 async fn drain_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut collected = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 4096];
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -789,9 +804,14 @@ async fn drain_bounded<R: AsyncRead + Unpin>(
             let remaining = limit - collected.len();
             let take = n.min(remaining);
             collected.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    Ok(collected)
+    Ok((collected, truncated))
 }
 
 fn stderr_excerpt(stderr: &str) -> String {
@@ -1713,6 +1733,63 @@ mod tests {
             Some("just a user comment")
         );
         assert_eq!(select_comment_line("  \n  "), None);
+    }
+
+    #[tokio::test]
+    async fn drain_bounded_reports_truncation_and_discards_incomplete_trailing_tag() {
+        // 1. Exact-limit payload is NOT truncated.
+        let exact = b"fav:aid=170001;cid=1307\n";
+        let (buf, truncated) = drain_bounded(&exact[..], exact.len()).await.unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            select_comment_line_bounded(&buf, truncated).as_deref(),
+            Some("fav:aid=170001;cid=1307")
+        );
+
+        // 2. Multi-line payload truncated mid-CID on trailing line (`cid=1307` -> `cid=13`):
+        //    must discard the incomplete final line and NEVER parse wrong CID 13!
+        let mut multiline = "user comment line\n".to_owned();
+        multiline.push_str(&"x".repeat(MAX_PROBE_STDOUT_BYTES - multiline.len() - 21));
+        multiline.push('\n');
+        multiline.push_str("fav:aid=170001;cid=1307\n");
+        assert!(multiline.len() > MAX_PROBE_STDOUT_BYTES);
+        let (buf, truncated) = drain_bounded(multiline.as_bytes(), MAX_PROBE_STDOUT_BYTES)
+            .await
+            .unwrap();
+        assert!(truncated);
+        let selected = select_comment_line_bounded(&buf, truncated);
+        assert_eq!(
+            selected
+                .as_deref()
+                .and_then(crate::downloader::parse_comment_tag),
+            None,
+            "mid-CID truncated tag must never parse as a wrong CID (got {selected:?})"
+        );
+
+        // 3. Single-line payload truncated mid-CID with no newline at all -> None.
+        let single_line = format!(
+            "{} fav:aid=170001;cid=1307\n",
+            "p".repeat(MAX_PROBE_STDOUT_BYTES - 22)
+        );
+        let (buf, truncated) = drain_bounded(single_line.as_bytes(), MAX_PROBE_STDOUT_BYTES)
+            .await
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(select_comment_line_bounded(&buf, truncated), None);
+
+        // 4. Complete tag on an earlier line before a truncated trailing line is preserved!
+        let earlier_complete = format!(
+            "fav:aid=170001;cid=1307\n{}",
+            "z".repeat(MAX_PROBE_STDOUT_BYTES)
+        );
+        let (buf, truncated) = drain_bounded(earlier_complete.as_bytes(), MAX_PROBE_STDOUT_BYTES)
+            .await
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(
+            select_comment_line_bounded(&buf, truncated).as_deref(),
+            Some("fav:aid=170001;cid=1307")
+        );
     }
 
     #[test]

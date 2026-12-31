@@ -519,6 +519,80 @@ pub const fn default_filename_style(in_workspace: bool) -> FilenameStyle {
     }
 }
 
+struct OwnedTempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OwnedTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Create a brand-new private (`0600` on Unix) temporary file in `dir` via `create_new(true)`,
+/// retrying on `AlreadyExists` collisions and returning an owned RAII cleanup guard created only
+/// after exclusive creation succeeds.
+fn create_private_temp_file(dir: &Path, prefix: &str) -> Result<(File, OwnedTempFileGuard)> {
+    const MAX_ATTEMPTS: usize = 64;
+    let pid = std::process::id();
+
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{prefix}.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                let guard = OwnedTempFileGuard::new(candidate);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .with_context(|| {
+                            format!(
+                                "Failed to set 0600 permissions on temporary config '{}'",
+                                guard.path.display()
+                            )
+                        })?;
+                }
+                return Ok((file, guard));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to create temporary config '{}'",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "Failed to allocate unique temporary config file in '{}' after {MAX_ATTEMPTS} attempts",
+        dir.display()
+    ))
+}
+
 /// Atomically persist `filename_style` in a TOML config file using `toml_edit` so existing keys,
 /// formatting, and comments are preserved, enforcing `0600` permissions on Unix.
 pub fn write_workspace_filename_style(path: &Path, style: FilenameStyle) -> Result<()> {
@@ -551,33 +625,30 @@ pub fn write_workspace_filename_style(path: &Path, style: FilenameStyle) -> Resu
         rendered.push('\n');
     }
 
-    let pid = std::process::id();
-    let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".config.toml.{pid}.{seq}.tmp"));
-
-    let write_res = (|| -> Result<()> {
-        let mut file = open_private_file(&tmp_path)?;
-        file.write_all(rendered.as_bytes()).with_context(|| {
-            format!("Failed to write temporary config '{}'", tmp_path.display())
-        })?;
-        file.sync_all()
-            .with_context(|| format!("Failed to sync temporary config '{}'", tmp_path.display()))?;
-        drop(file);
-        std::fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "Failed to atomically replace config '{}' from '{}'",
-                path.display(),
-                tmp_path.display()
-            )
-        })?;
-        set_file_permissions_private(path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
+    let (mut file, mut tmp_guard) = create_private_temp_file(parent, ".config.toml")?;
+    file.write_all(rendered.as_bytes()).with_context(|| {
+        format!(
+            "Failed to write temporary config '{}'",
+            tmp_guard.path.display()
+        )
+    })?;
+    file.sync_all().with_context(|| {
+        format!(
+            "Failed to sync temporary config '{}'",
+            tmp_guard.path.display()
+        )
+    })?;
+    drop(file);
+    std::fs::rename(&tmp_guard.path, path).with_context(|| {
+        format!(
+            "Failed to atomically replace config '{}' from '{}'",
+            path.display(),
+            tmp_guard.path.display()
+        )
+    })?;
+    tmp_guard.disarm();
+    set_file_permissions_private(path)?;
+    Ok(())
 }
 
 /// Initialize `<workspace>/.fav/config.toml` with `filename_style` for a newly initialized
@@ -1214,5 +1285,56 @@ tmp_dir = "staging"
                 .unwrap(),
             Some(FilenameStyle::Legacy)
         );
+    }
+
+    #[test]
+    fn write_workspace_filename_style_retries_colliding_temp_file_without_stale_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fav_dir = tmp.path().join(".fav");
+        std::fs::create_dir_all(&fav_dir).unwrap();
+        let cfg_path = fav_dir.join("config.toml");
+
+        // Pre-populate several upcoming predictable temp filenames with long garbage content
+        // to simulate leftovers from a crashed process with a reused PID.
+        let pid = std::process::id();
+        let next_seq = CONFIG_TMP_COUNTER.load(Ordering::Relaxed);
+        let colliding: Vec<PathBuf> = (0..4)
+            .map(|offset| {
+                let p = fav_dir.join(format!(".config.toml.{pid}.{}.tmp", next_seq + offset));
+                std::fs::write(
+                    &p,
+                    "stale = \"TRAILING_GARBAGE_THAT_MUST_NEVER_SURVIVE\"\n".repeat(10),
+                )
+                .unwrap();
+                p
+            })
+            .collect();
+
+        write_workspace_filename_style(&cfg_path, FilenameStyle::Readable).unwrap();
+
+        let written = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(written, "filename_style = \"readable\"\n");
+        assert!(!written.contains("TRAILING_GARBAGE"));
+
+        // Pre-existing colliding temp files must NOT have been overwritten or deleted.
+        for p in &colliding {
+            assert!(
+                p.is_file(),
+                "pre-existing temp file must stay untouched: {}",
+                p.display()
+            );
+            assert!(
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .contains("TRAILING_GARBAGE")
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

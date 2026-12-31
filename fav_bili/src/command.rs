@@ -1519,12 +1519,40 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
                  COMPREPLY=( $(compgen -W \"$({bin_name} \"$@\" __complete \"$kind\" \"$cur\" 2>/dev/null | cut -f1)\" -- \"$cur\") )\n\
              }}\n\
              \n\
+             _{fn_ident}_call_static() {{\n\
+                 local -a orig_words=(\"${{COMP_WORDS[@]}}\")\n\
+                 local sub_idx=1 w\n\
+                 while [[ $sub_idx -lt $COMP_CWORD ]]; do\n\
+                     w=\"${{COMP_WORDS[$sub_idx]}}\"\n\
+                     case \"$w\" in\n\
+                         -C|--dir|--color)\n\
+                             ((sub_idx += 2))\n\
+                             continue\n\
+                             ;;\n\
+                         -*)\n\
+                             ((sub_idx += 1))\n\
+                             continue\n\
+                             ;;\n\
+                         *)\n\
+                             if [[ \"$w\" == \"mv\" || \"$w\" == \"migrate\" ]]; then\n\
+                                 COMP_WORDS[$sub_idx]=\"rename\"\n\
+                             fi\n\
+                             break\n\
+                             ;;\n\
+                     esac\n\
+                 done\n\
+                 _{fn_ident} \"$@\"\n\
+                 local rc=$?\n\
+                 COMP_WORDS=(\"${{orig_words[@]}}\")\n\
+                 return $rc\n\
+             }}\n\
+             \n\
              _{fn_ident}_with_dynamic() {{\n\
                  local cur prev\n\
                  cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
                  prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
                  if [[ \"${{cur}}\" == -* ]]; then\n\
-                     _{fn_ident} \"$@\"\n\
+                     _{fn_ident}_call_static \"$@\"\n\
                      return $?\n\
                  fi\n\
                  local -a dir_args=()\n\
@@ -1565,7 +1593,7 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
                          return 0\n\
                          ;;\n\
                      {VALUE_TAKING_FLAGS_SH})\n\
-                         _{fn_ident} \"$@\"\n\
+                         _{fn_ident}_call_static \"$@\"\n\
                          return $?\n\
                          ;;\n\
                  esac\n\
@@ -1615,7 +1643,7 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
                          return 0\n\
                          ;;\n\
                  esac\n\
-                 _{fn_ident} \"$@\"\n\
+                 _{fn_ident}_call_static \"$@\"\n\
              }}\n\
              \n\
              if [[ \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]}}\" -ge 4 || \"${{BASH_VERSINFO[0]}}\" -gt 4 ]]; then\n\
@@ -2002,7 +2030,8 @@ fn wire_nushell_dynamic_completers(script: &str, bin_name: &str) -> String {
                     "activate account" | "deactivate account" | "auth logout" | "auth check" => {
                         Some("accounts")
                     }
-                    "pull" | "like" | "rename" | "media reset" | "media skip" => Some("medias"),
+                    "pull" | "like" | "rename" | "mv" | "migrate" | "media reset"
+                    | "media skip" => Some("medias"),
                     _ => None,
                 };
             }
@@ -2026,6 +2055,48 @@ fn wire_nushell_dynamic_completers(script: &str, bin_name: &str) -> String {
     out
 }
 
+/// Emit `export extern` definitions for the hidden `mv` and `migrate` aliases of `rename`
+/// mirroring the exact signature of `export extern "{bin_name} rename" [...]` (F35).
+fn emit_nushell_rename_alias_externs(script: &str, bin_name: &str) -> String {
+    let target_cmd = format!("{bin_name} rename");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut capturing_indent: Option<String> = None;
+    let mut captured_body: Vec<String> = Vec::new();
+
+    for line in script.lines() {
+        let trimmed = line.trim();
+        out_lines.push(line.to_owned());
+
+        if let Some(indent) = capturing_indent.as_deref() {
+            captured_body.push(line.to_owned());
+            if trimmed == "]" {
+                for alias in ["mv", "migrate"] {
+                    out_lines.push(String::new());
+                    out_lines.push(format!("{indent}# Alias for `{bin_name} rename`"));
+                    out_lines.push(format!("{indent}export extern \"{bin_name} {alias}\" ["));
+                    out_lines.extend(captured_body.iter().cloned());
+                }
+                capturing_indent = None;
+                captured_body.clear();
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("export extern ")
+            && let Some(cmd_part) = rest.strip_suffix('[')
+            && cmd_part.trim().trim_matches('"') == target_cmd
+        {
+            let indent_len = line.len() - line.trim_start().len();
+            capturing_indent = Some(line[..indent_len].to_owned());
+            captured_body.clear();
+        }
+    }
+
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    out
+}
+
 pub fn generate_completion_script(
     cmd: &mut Command,
     shell: CompletionShell,
@@ -2046,6 +2117,9 @@ pub fn generate_completion_script(
         }
     }
     let mut script = String::from_utf8(buf).unwrap_or_default();
+    if shell == CompletionShell::Nushell {
+        script = emit_nushell_rename_alias_externs(&script, bin_name);
+    }
     if !static_only {
         match shell {
             CompletionShell::Zsh => {
@@ -3497,6 +3571,140 @@ mod tests {
                 script.contains("--subdirs"),
                 "missing --subdirs in {shell:?} completion"
             );
+        }
+    }
+
+    #[test]
+    fn bash_and_nushell_completions_support_mv_and_migrate_aliases() {
+        let mut cmd = build_command();
+
+        // 1. Nushell: BOTH dynamic and `--static` scripts must emit `export extern` definitions
+        //    for `fav mv` and `fav migrate` mirroring `fav rename` (F35).
+        for static_only in [false, true] {
+            let nu =
+                generate_completion_script(&mut cmd, CompletionShell::Nushell, "fav", static_only);
+            assert!(
+                nu.contains("export extern \"fav rename\" ["),
+                "missing rename extern (static_only={static_only})"
+            );
+            assert!(
+                nu.contains("export extern \"fav mv\" ["),
+                "missing mv extern (static_only={static_only})"
+            );
+            assert!(
+                nu.contains("export extern \"fav migrate\" ["),
+                "missing migrate extern (static_only={static_only})"
+            );
+            // Extract each alias extern block and verify it contains rename flags + dynamic completers.
+            for alias in ["mv", "migrate"] {
+                let header = format!("export extern \"fav {alias}\" [");
+                let after = nu.split_once(&header).expect("alias block present").1;
+                let block = after.split_once("\n  ]").expect("alias block closed").0;
+                assert!(block.contains("--to"), "missing --to in {alias} extern");
+                assert!(
+                    block.contains("--on-conflict"),
+                    "missing --on-conflict in {alias} extern"
+                );
+                assert!(
+                    block.contains("--subdirs"),
+                    "missing --subdirs in {alias} extern"
+                );
+                assert!(
+                    block.contains("--media"),
+                    "missing --media in {alias} extern"
+                );
+                if !static_only {
+                    assert!(
+                        block.contains("@\"nu-complete fav medias\""),
+                        "missing dynamic medias completer in {alias} extern:\n{block}"
+                    );
+                }
+            }
+        }
+
+        // 2. Bash dynamic completion: actually execute `bash` on the generated completion script
+        //    and verify `mv`/`migrate` normalize to `rename` for flags AND `--to`/`--subdirs` values!
+        let bash_script = generate_completion_script(&mut cmd, CompletionShell::Bash, "fav", false);
+        assert!(bash_script.contains("_fav_call_static()"));
+
+        #[cfg(unix)]
+        {
+            let run_bash_comp = |words: &[&str], cword: usize| -> (Vec<String>, Vec<String>) {
+                let mut words_decl = String::new();
+                for w in words {
+                    words_decl.push('\'');
+                    words_decl.push_str(&w.replace('\'', "'\\''"));
+                    words_decl.push_str("' ");
+                }
+                let harness = format!(
+                    "{bash_script}\n\
+                     COMP_WORDS=({words_decl})\n\
+                     COMP_CWORD={cword}\n\
+                     COMPREPLY=()\n\
+                     _fav_with_dynamic fav \"${{COMP_WORDS[$COMP_CWORD]}}\" \"${{COMP_WORDS[$((COMP_CWORD-1))]}}\"\n\
+                     printf 'REPLY:%s\\n' \"${{COMPREPLY[@]}}\"\n\
+                     printf 'WORDS:%s\\n' \"${{COMP_WORDS[@]}}\"\n"
+                );
+                let out = std::process::Command::new("bash")
+                    .arg("-c")
+                    .arg(harness)
+                    .output()
+                    .expect("run bash completion harness");
+                assert!(
+                    out.status.success(),
+                    "bash completion harness failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut replies = Vec::new();
+                let mut restored_words = Vec::new();
+                for line in stdout.lines() {
+                    if let Some(r) = line.strip_prefix("REPLY:")
+                        && !r.is_empty()
+                    {
+                        replies.push(r.to_owned());
+                    } else if let Some(w) = line.strip_prefix("WORDS:") {
+                        restored_words.push(w.to_owned());
+                    }
+                }
+                (replies, restored_words)
+            };
+
+            let (ren_to, _) = run_bash_comp(&["fav", "rename", "--to", "r"], 3);
+            assert!(
+                ren_to.iter().any(|r| r == "readable"),
+                "expected readable for `fav rename --to r`, got {ren_to:?}"
+            );
+
+            for alias in ["mv", "migrate"] {
+                let (to_replies, words_after) = run_bash_comp(&["fav", alias, "--to", "r"], 3);
+                assert!(
+                    to_replies.iter().any(|r| r == "readable"),
+                    "expected readable for `fav {alias} --to r`, got {to_replies:?}"
+                );
+                assert!(
+                    !to_replies.iter().any(|r| r == "rename"),
+                    "must NOT return top-level subcommand `rename` for `fav {alias} --to r`, got {to_replies:?}"
+                );
+                assert_eq!(
+                    words_after,
+                    vec!["fav", alias, "--to", "r"],
+                    "COMP_WORDS must be restored after static delegation"
+                );
+
+                let (flag_replies, _) = run_bash_comp(&["fav", alias, "--on-c"], 2);
+                assert!(
+                    flag_replies.iter().any(|r| r == "--on-conflict"),
+                    "expected --on-conflict for `fav {alias} --on-c`, got {flag_replies:?}"
+                );
+
+                let (dir_prefixed, _) =
+                    run_bash_comp(&["fav", "-C", "/tmp/ws", alias, "--subdirs", "f"], 5);
+                assert!(
+                    dir_prefixed.iter().any(|r| r == "flatten"),
+                    "expected flatten for `fav -C /tmp/ws {alias} --subdirs f`, got {dir_prefixed:?}"
+                );
+            }
         }
     }
 }

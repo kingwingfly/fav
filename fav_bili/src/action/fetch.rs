@@ -716,11 +716,12 @@ pub async fn fetch(ctx: &AppContext, mut opts: FetchOptions) -> AppResult<()> {
         }
     }
 
-    // Phase 4: Backfill UP metadata ONLY for active medias still missing any `media_up` link.
+    // Phase 4: Backfill UP/owner metadata for active medias missing any `media_up` link OR
+    // multi-UP collaborations still lacking an authoritative `is_owner = true` row.
     // Unless `--full` / `--refresh-status` is passed, skip terminal/errored states to avoid wasted `/view` calls.
     let missing_up_medias: Vec<media::Model> = ctx
         .db
-        .all_active_medias_without_up()
+        .all_active_medias_needing_owner_backfill()
         .await?
         .into_iter()
         .filter(|m| {
@@ -2950,5 +2951,165 @@ mod tests {
 
         let primary = ctx.db.primary_ups_for_media_ids(&[900]).await.unwrap();
         assert_eq!(primary.get(&900), Some(&(500, "PrimaryOwner".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn phase4_heals_migrated_ownerless_multi_up_active_collab() {
+        let view_hits = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let hits_c = view_hits.clone();
+        let base = spawn_http(move |target| {
+            let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+            match path {
+                "/x/web-interface/nav" => r#"{"code":0,"data":{"isLogin":true,"mid":1,"uname":"A","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#.to_owned(),
+                "/x/frontend/finger/spi" => r#"{"code":0,"data":{"b_3":"B3","b_4":"B4"}}"#.to_owned(),
+                "/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket" => r#"{"code":0,"data":{"ticket":"t","created_at":1,"ttl":3600}}"#.to_owned(),
+                "/x/v3/fav/folder/created/list-all" => r#"{"code":0,"data":{"count":1,"list":[{"id":10,"title":"S","media_count":1}]}}"#.to_owned(),
+                "/x/v3/fav/folder/collected/list" => r#"{"code":0,"data":{"count":0,"list":[],"has_more":false}}"#.to_owned(),
+                "/x/v3/fav/resource/list" => r#"{"code":0,"data":{"has_more":false,"medias":[{"id":910,"bv_id":"BV17x411w7KC","title":"Migrated Collab","type":2,"attr":0}]}}"#.to_owned(),
+                "/x/web-interface/wbi/view" => {
+                    if let Some(aid) = query_param(target, "aid").and_then(|s| s.parse::<i64>().ok()) {
+                        hits_c.lock().unwrap().push(aid);
+                    }
+                    r#"{
+                "code": 0,
+                "data": {
+                    "aid": 910,
+                    "bvid": "BV17x411w7KC",
+                    "title": "Migrated Collab",
+                    "owner": { "mid": 500, "name": "TrueOwner" },
+                    "staff": [
+                        { "mid": 500, "name": "TrueOwner" },
+                        { "mid": 10, "name": "GuestFeedUp" }
+                    ],
+                    "pages": [{ "cid": 9101, "page": 1, "part": "P1", "duration": 60 }]
+                }
+            }"#.to_owned()
+                }
+                _ => r#"{"code":0,"data":{}}"#.to_owned(),
+            }
+        })
+        .await;
+
+        let db = Db::open_in_memory().await.unwrap();
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=s".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 10,
+            name: "S".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 10,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+        db.upsert_ups([
+            up::Model {
+                up_id: 10,
+                name: "GuestFeedUp".to_owned(),
+                state: UpState::Inactive.to_string(),
+                sync_complete: false,
+                resume_page: None,
+            },
+            up::Model {
+                up_id: 500,
+                name: "TrueOwner".to_owned(),
+                state: UpState::Inactive.to_string(),
+                sync_complete: false,
+                resume_page: None,
+            },
+        ])
+        .await
+        .unwrap();
+        db.upsert_medias([media::Model {
+            id: 910,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "Migrated Collab".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 910,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+        // Migrated multi-UP collab: GuestFeedUp has `from_up_feed = true`, both have `is_owner = false`.
+        db.upsert_media_ups([
+            media_up::Model {
+                id: 910,
+                up_id: 10,
+                from_up_feed: true,
+                is_owner: false,
+            },
+            media_up::Model {
+                id: 910,
+                up_id: 500,
+                from_up_feed: false,
+                is_owner: false,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let before = db.primary_up_infos_for_media_ids(&[910]).await.unwrap();
+        assert_eq!(
+            before.get(&910).map(|p| (p.up_id, p.is_owner)),
+            Some((10, false))
+        );
+
+        let (_tmp, ctx) = test_ctx_with_cfg(base, Config::default(), db);
+        fetch(
+            &ctx,
+            FetchOptions {
+                sets_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*view_hits.lock().unwrap(), vec![910]);
+        let after = ctx.db.primary_up_infos_for_media_ids(&[910]).await.unwrap();
+        assert_eq!(
+            after.get(&910),
+            Some(&crate::db::PrimaryUp {
+                up_id: 500,
+                name: "TrueOwner".to_owned(),
+                is_owner: true,
+            })
+        );
+        // Subsequent fetch must NOT re-query `/view` once owner is healed!
+        view_hits.lock().unwrap().clear();
+        fetch(
+            &ctx,
+            FetchOptions {
+                sets_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(view_hits.lock().unwrap().is_empty());
     }
 }

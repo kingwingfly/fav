@@ -366,6 +366,7 @@ async fn collect_doctor_checks(
             let verified = report.total_verified();
             let relocated = report.relocated.len();
             let ambiguous = report.total_ambiguous_items();
+            let unverified = report.total_unverified_items();
             let missing = report.total_missing_items();
             let total = report.total_checked();
 
@@ -426,6 +427,22 @@ async fn collect_doctor_checks(
                         sample.join("; ")
                     ));
                 }
+                if unverified > 0 {
+                    if report.unverified_legacy_ids.is_empty() {
+                        parts.push(format!("{unverified} unverified page(s) (probe cap)"));
+                    } else if report.unverified_pages.is_empty() {
+                        parts.push(format!(
+                            "{} unverified legacy media(s) (probe cap)",
+                            report.unverified_legacy_ids.len()
+                        ));
+                    } else {
+                        parts.push(format!(
+                            "{} unverified page(s) + {} unverified legacy media(s) (probe cap)",
+                            report.unverified_pages.len(),
+                            report.unverified_legacy_ids.len()
+                        ));
+                    }
+                }
                 if missing > 0 {
                     if report.missing_legacy_ids.is_empty() {
                         parts.push(format!("{missing} missing page(s)"));
@@ -465,13 +482,14 @@ async fn collect_doctor_checks(
                         "Inspect and deduplicate/rename ambiguous files manually (fav will not auto-relink or re-download them; use `fav doctor --json` for full candidate lists).",
                     );
                 }
-                if report.tag_probe_budget_exceeded {
+                if unverified > 0 || report.tag_probe_budget_exceeded {
                     hint_parts.push(
-                        "Run `fav doctor --deep` to probe all remaining unclaimed media files.",
+                        "Run `fav doctor --deep` (or `fav pull --recheck --deep`) to probe all remaining unclaimed media files; unverified items will not be reset until verified.",
                     );
                 }
 
-                let details = if ambiguous > 0 || report.tag_probe_budget_exceeded {
+                let details = if ambiguous > 0 || unverified > 0 || report.tag_probe_budget_exceeded
+                {
                     Some(serde_json::json!({
                         "ambiguous_pages": report.ambiguous_pages,
                         "ambiguous_legacy": report.ambiguous_legacy_ids
@@ -481,6 +499,8 @@ async fn collect_doctor_checks(
                                 "candidates": candidates,
                             }))
                             .collect::<Vec<_>>(),
+                        "unverified_pages": report.unverified_pages,
+                        "unverified_legacy_ids": report.unverified_legacy_ids,
                         "tag_probes_performed": report.tag_probes_performed,
                         "tag_probe_budget_exceeded": report.tag_probe_budget_exceeded,
                     }))
@@ -1301,5 +1321,151 @@ ramfs /var/ramdisk ramfs rw 0 0
         );
         let details = disk_sync.details.as_ref().expect("expected JSON details");
         assert_eq!(details["ambiguous_pages"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_unverified_pages_as_warn_with_json_details_and_deep_recovers() {
+        use std::sync::Arc;
+
+        use crate::{
+            api::BiliClientConfig,
+            config::{Config, Workspace},
+            db::Db,
+            entity::{account, media, media_set, set, set_account},
+            muxer::test_support::MockMuxer,
+            state::{AccountState, MediaState, MediaType, SetKind, SetState},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=s; bili_jct=c".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 100,
+            name: "ActiveSet".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 100,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+        db.upsert_medias([media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "CappedTarget".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 170_001,
+            set_id: 100,
+        }])
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "P1".to_owned(),
+            "old/170001-CappedTarget.mp4".to_owned(),
+            Some(50_000_000),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Populate >128 unrelated files so default probe budget (128) is exceeded before `zzz_target.mp4`.
+        for i in 0..135 {
+            std::fs::write(out_dir.join(format!("noise_{i:03}.mp4")), b"noise").unwrap();
+        }
+        std::fs::write(
+            out_dir.join("zzz_target.mp4"),
+            b"mock-mp4\nfav:aid=170001;cid=1001\n",
+        )
+        .unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            BiliClientConfig::default(),
+        );
+
+        let (checks, non_auth_failed, auth_failed) = collect_doctor_checks(
+            &ctx,
+            &DoctorOptions {
+                format: OutputFormat::Json,
+                offline: true,
+                output_dir: Some(out_dir.clone()),
+                deep: false,
+            },
+        )
+        .await;
+        assert!(!non_auth_failed && !auth_failed);
+        let disk_sync = checks.iter().find(|c| c.name == "disk_sync").unwrap();
+        assert_eq!(disk_sync.status, CheckStatus::Warn);
+        assert!(
+            disk_sync.detail.contains("unverified"),
+            "detail: {}",
+            disk_sync.detail
+        );
+        assert!(
+            !disk_sync.detail.contains("missing"),
+            "capped page must be reported unverified, not missing: {}",
+            disk_sync.detail
+        );
+        assert!(
+            disk_sync
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("--deep")
+        );
+        let details = disk_sync.details.as_ref().expect("expected JSON details");
+        assert_eq!(details["unverified_pages"].as_array().unwrap().len(), 1);
+        assert_eq!(details["tag_probe_budget_exceeded"], true);
+
+        // Follow-up `--deep` inspects all files and finds the relocated page (0 unverified)!
+        let (deep_checks, _, _) = collect_doctor_checks(
+            &ctx,
+            &DoctorOptions {
+                format: OutputFormat::Json,
+                offline: true,
+                output_dir: Some(out_dir),
+                deep: true,
+            },
+        )
+        .await;
+        let deep_sync = deep_checks.iter().find(|c| c.name == "disk_sync").unwrap();
+        assert_eq!(deep_sync.status, CheckStatus::Warn);
+        assert!(deep_sync.detail.contains("1 relocated/renamed"));
+        assert!(!deep_sync.detail.contains("unverified"));
     }
 }

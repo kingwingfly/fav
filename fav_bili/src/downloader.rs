@@ -1,5 +1,5 @@
 use std::{
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -234,12 +234,48 @@ pub fn metadata_size_and_inode(meta: &std::fs::Metadata) -> (u64, Option<u64>) {
     (size, inode)
 }
 
-/// Resolve a recorded `local_path` (relative to `output_dir` or absolute), handling both POSIX `/`
-/// and legacy Windows `\` separators in relative paths.
-pub fn resolve_recorded_path(output_dir: &Path, recorded: &str) -> PathBuf {
+fn push_safe_relative_segments(
+    output_dir: &Path,
+    segments: impl Iterator<Item = impl AsRef<str>>,
+) -> Option<PathBuf> {
+    let mut out = output_dir.to_path_buf();
+    let mut pushed_any = false;
+    for raw_seg in segments {
+        let seg = raw_seg.as_ref();
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => {
+                out.push(seg);
+                pushed_any = true;
+            }
+            _ => return None,
+        }
+    }
+    pushed_any.then_some(out)
+}
+
+/// Safely resolve a recorded `local_path` (relative to `output_dir` or absolute), rejecting any
+/// parent-directory traversal (`..`) segments.
+///
+/// On Unix, if `recorded` contains literal `\` characters and the exact native path under
+/// `output_dir` exists on disk, that native path is returned without splitting `\`; otherwise
+/// legacy Windows `\` separators are split only after verifying no `..` traversal occurs.
+pub fn try_resolve_recorded_path(output_dir: &Path, recorded: &str) -> Option<PathBuf> {
+    if recorded.is_empty() {
+        return None;
+    }
     let p = Path::new(recorded);
     if p.is_absolute() {
-        return p.to_path_buf();
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        return Some(p.to_path_buf());
     }
     let bytes = recorded.as_bytes();
     if bytes.len() >= 3
@@ -247,16 +283,30 @@ pub fn resolve_recorded_path(output_dir: &Path, recorded: &str) -> PathBuf {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
     {
-        return p.to_path_buf();
-    }
-    let mut out = output_dir.to_path_buf();
-    for seg in recorded.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
+        if recorded.split(['/', '\\']).any(|seg| seg == "..") {
+            return None;
         }
-        out.push(seg);
+        return Some(p.to_path_buf());
     }
-    out
+
+    // On Unix, prefer a literal native filename containing `\` when it actually exists under
+    // `output_dir`, without splitting `\` into subdirectories.
+    #[cfg(unix)]
+    if recorded.contains('\\') {
+        let native = push_safe_relative_segments(output_dir, recorded.split('/'))?;
+        if std::fs::symlink_metadata(&native).is_ok() {
+            return Some(native);
+        }
+    }
+
+    push_safe_relative_segments(output_dir, recorded.split(['/', '\\']))
+}
+
+/// Resolve a recorded `local_path` (relative to `output_dir` or absolute), handling both POSIX `/`
+/// and legacy Windows `\` separators while rejecting `..` parent traversal (returns an empty
+/// [`PathBuf`] if rejected so callers can never traverse outside `output_dir`).
+pub fn resolve_recorded_path(output_dir: &Path, recorded: &str) -> PathBuf {
+    try_resolve_recorded_path(output_dir, recorded).unwrap_or_default()
 }
 
 /// Predict the dry-run output filename extension given audio extraction settings.
@@ -1233,6 +1283,43 @@ mod tests {
             resolve_recorded_path(base, "/abs/path/video.mp4"),
             PathBuf::from("/abs/path/video.mp4")
         );
+
+        // Parent traversal segments MUST be rejected (both `/` and `\` forms).
+        assert_eq!(try_resolve_recorded_path(base, "../outside.mp4"), None);
+        assert_eq!(try_resolve_recorded_path(base, "x/../../outside.mp4"), None);
+        assert_eq!(
+            try_resolve_recorded_path(base, r"x\..\..\sibling\Demo [BV17x411w7KC].mp4"),
+            None
+        );
+        assert_eq!(
+            resolve_recorded_path(base, "../outside.mp4"),
+            PathBuf::new()
+        );
+
+        // On Unix, an existing file whose literal basename contains `\` (even with `\..\`)
+        // resolves directly to the native file inside `output_dir` without splitting `\`.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let out_dir = tmp.path().join("out");
+            let sibling_dir = tmp.path().join("sibling");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::create_dir_all(&sibling_dir).unwrap();
+
+            let tricky_name = r"x\..\..\sibling\Demo [BV17x411w7KC].mp4";
+            let native_file = out_dir.join(tricky_name);
+            let external_file = sibling_dir.join("Demo [BV17x411w7KC].mp4");
+            std::fs::write(&native_file, b"inside").unwrap();
+            std::fs::write(&external_file, b"outside").unwrap();
+
+            assert_eq!(
+                try_resolve_recorded_path(&out_dir, tricky_name),
+                Some(native_file.clone())
+            );
+            // Once the literal native file is gone, it MUST NOT traverse to `external_file`!
+            std::fs::remove_file(&native_file).unwrap();
+            assert_eq!(try_resolve_recorded_path(&out_dir, tricky_name), None);
+        }
     }
 
     #[tokio::test]

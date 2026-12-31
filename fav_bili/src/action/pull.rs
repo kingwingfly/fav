@@ -17,7 +17,7 @@ use crate::{
     db::{Db, PullFilter, media_up::real_up_name},
     downloader::{
         PageTarget, StreamDownloadParams, download_and_mux_page, fetch_page_playurl,
-        preview_extension, resolve_recorded_path,
+        preview_extension, try_resolve_recorded_path,
     },
     entity::{media, media_page, media_up, up},
     error::{AppError, AppResult},
@@ -160,6 +160,8 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         .await
         .with_context(|| format!("Failed to create temp directory '{}'", tmp_dir.display()))?;
 
+    let mut protected_page_keys: HashSet<(i64, i64)> = HashSet::new();
+
     if should_recheck {
         let report = reconcile_completed_medias_with_options(
             &ctx.db,
@@ -170,6 +172,12 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
             recheck_options,
         )
         .await?;
+        for amb in &report.ambiguous_pages {
+            protected_page_keys.insert((amb.media_id, amb.cid));
+        }
+        for unv in &report.unverified_pages {
+            protected_page_keys.insert((unv.media_id, unv.cid));
+        }
         let applied = apply_reconciliation(&ctx.db, &report).await?;
         if applied.relinked_pages > 0 {
             info!(
@@ -192,7 +200,15 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                 paths.join(", ")
             );
         }
-        if report.tag_probe_budget_exceeded {
+        if report.total_unverified_items() > 0 {
+            warn!(
+                "Recheck left {} unverified item(s) ({} page(s), {} legacy media(s)) because the container-tag probe cap ({} probes) was reached; preserved Completed state and metadata — pass --deep (or run `fav doctor --deep`) to inspect all remaining unclaimed files.",
+                report.total_unverified_items(),
+                report.unverified_pages.len(),
+                report.unverified_legacy_ids.len(),
+                report.tag_probes_performed
+            );
+        } else if report.tag_probe_budget_exceeded {
             warn!(
                 "Recheck hit container-tag probe cap ({} probes) on a large mixed directory; pass --deep (or run `fav doctor --deep`) to scan all remaining unclaimed files.",
                 report.tag_probes_performed
@@ -210,11 +226,12 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                 "Recheck reset {} missing page(s) across partially downloaded media(s) for re-download.",
                 applied.reset_pages,
             );
-        } else if report.total_ambiguous_items() > 0 {
+        } else if report.total_ambiguous_items() > 0 || report.total_unverified_items() > 0 {
             warn!(
-                "Recheck verified {} active completed item(s); {} ambiguous item(s) require manual resolution (0 missing).",
+                "Recheck verified {} active completed item(s); {} ambiguous and {} unverified item(s) preserved (0 missing).",
                 report.total_verified(),
-                report.total_ambiguous_items()
+                report.total_ambiguous_items(),
+                report.total_unverified_items()
             );
         } else {
             info!(
@@ -223,6 +240,8 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
             );
         }
     }
+
+    let protected_page_keys = Arc::new(protected_page_keys);
 
     let jobs = ctx.effective_jobs(opts.jobs);
     let stream_params = Arc::new(StreamDownloadParams {
@@ -323,6 +342,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                 let params = stream_params.clone();
                 let in_flight = in_flight.clone();
                 let remaining_accounts = remaining_account_ids.clone();
+                let protected_pages = protected_page_keys.clone();
                 let force = opts.force;
                 async move {
                     if token.is_cancelled() {
@@ -339,6 +359,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                         token,
                         &in_flight,
                         &remaining_accounts,
+                        &protected_pages,
                     )
                     .await;
                     (media_row.id, outcome)
@@ -613,6 +634,7 @@ async fn download_media(
     cancel: CancellationToken,
     in_flight: &Mutex<HashSet<i64>>,
     remaining_account_ids: &[i64],
+    protected_page_keys: &HashSet<(i64, i64)>,
 ) -> MediaOutcome {
     match MediaType::from_str(&media_row.r#type) {
         Ok(MediaType::Video) => {}
@@ -646,6 +668,7 @@ async fn download_media(
         force,
         cancel,
         remaining_account_ids,
+        protected_page_keys,
     )
     .await;
     {
@@ -666,6 +689,7 @@ async fn download_video_media(
     force: bool,
     cancel: CancellationToken,
     remaining_account_ids: &[i64],
+    protected_page_keys: &HashSet<(i64, i64)>,
 ) -> MediaOutcome {
     if let Err(e) = ctx
         .db
@@ -778,6 +802,9 @@ async fn download_video_media(
         None
     };
 
+    let mut skipped_protected_pages = 0usize;
+    let mut downloaded_pages = 0usize;
+
     for Page {
         cid, page, part, ..
     } in info.pages
@@ -790,25 +817,34 @@ async fn download_video_media(
             return MediaOutcome::Cancelled;
         }
 
+        // F7 / F21: Never re-download or overwrite a page flagged Ambiguous or Unverified by
+        // reconciliation, even when a sibling page of the same multi-page media was Missing.
+        if !force && protected_page_keys.contains(&(media_row.id, cid)) {
+            warn!(
+                "Skipping ambiguous/unverified media<{} {}> page {} (cid={}) to avoid overwriting unverified files; resolve manually or re-run with `--deep`.",
+                media_row.id, media_title, page, cid
+            );
+            skipped_protected_pages += 1;
+            continue;
+        }
+
         // Skip already-completed pages whose local output file still exists and is non-empty.
         if !force
             && let Some(prev) = existing_pages.get(&cid)
             && prev.state == MediaPageState::Completed.as_str()
             && let Some(ref rel_or_abs) = prev.local_path
-        {
-            let candidate_path = resolve_recorded_path(output_dir, rel_or_abs);
-            if tokio::fs::metadata(&candidate_path)
+            && let Some(candidate_path) = try_resolve_recorded_path(output_dir, rel_or_abs)
+            && tokio::fs::metadata(&candidate_path)
                 .await
                 .is_ok_and(|m| m.is_file() && m.len() > 0)
-            {
-                debug!(
-                    aid = media_row.id,
-                    cid,
-                    path = %candidate_path.display(),
-                    "Skipping already-completed page present on disk"
-                );
-                continue;
-            }
+        {
+            debug!(
+                aid = media_row.id,
+                cid,
+                path = %candidate_path.display(),
+                "Skipping already-completed page present on disk"
+            );
+            continue;
         }
 
         let dash_data = match fetch_page_playurl(client, media_row.id, cid, stream_params).await {
@@ -853,6 +889,7 @@ async fn download_video_media(
 
         match page_res {
             Ok(page_info) => {
+                downloaded_pages += 1;
                 let file_size = i64::try_from(page_info.file_size).ok();
                 let file_inode = page_info.file_inode.and_then(|ino| i64::try_from(ino).ok());
                 if let Err(e) = ctx
@@ -896,6 +933,16 @@ async fn download_video_media(
         }
     }
 
+    if skipped_protected_pages > 0 && downloaded_pages == 0 {
+        let restore_state = MediaState::from_str(&media_row.state).unwrap_or(MediaState::Pending);
+        let _ = ctx.db.set_media_state(media_row.id, restore_state).await;
+        warn!(
+            "Skipped [{}] {} ({skipped_protected_pages} ambiguous/unverified page(s) preserved).",
+            media_row.bv_id, media_title
+        );
+        return MediaOutcome::Skipped;
+    }
+
     if let Err(e) = ctx
         .db
         .set_media_state(media_row.id, MediaState::Completed)
@@ -907,7 +954,14 @@ async fn download_video_media(
         ));
     }
 
-    info!("Downloaded [{}] {}", media_row.bv_id, media_title);
+    if skipped_protected_pages > 0 {
+        warn!(
+            "Downloaded missing page(s) for [{}] {} while preserving {skipped_protected_pages} ambiguous/unverified page(s).",
+            media_row.bv_id, media_title
+        );
+    } else {
+        info!("Downloaded [{}] {}", media_row.bv_id, media_title);
+    }
     MediaOutcome::Downloaded
 }
 
@@ -1026,8 +1080,16 @@ async fn run_pull_dry_run(
         } else {
             String::new()
         };
+        let unv_note = if rep.total_unverified_items() > 0 {
+            format!(
+                ", {} unverified item(s) (probe cap; would preserve)",
+                rep.total_unverified_items()
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[dry-run] Recheck: {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s) across {} media(s) (would reset & re-download){amb_note}",
+            "[dry-run] Recheck: {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s) across {} media(s) (would reset & re-download){amb_note}{unv_note}",
             rep.relocated.len(),
             rep.missing_pages.len(),
             rep.missing_legacy_ids.len(),
@@ -1067,6 +1129,15 @@ async fn run_pull_dry_run(
                 .collect()
         })
         .unwrap_or_default();
+    let protected_page_pairs: HashSet<(i64, i64)> = recheck_report
+        .map(|rep| {
+            rep.ambiguous_pages
+                .iter()
+                .map(|a| (a.media_id, a.cid))
+                .chain(rep.unverified_pages.iter().map(|u| (u.media_id, u.cid)))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let ext = preview_extension(sound_only, audio_format);
     eprintln!(
@@ -1087,8 +1158,9 @@ async fn run_pull_dry_run(
                 .iter()
                 .filter(|p| {
                     opts.force
-                        || p.state != MediaPageState::Completed.as_str()
-                        || missing_page_pairs.contains(&(m.id, p.cid))
+                        || (!protected_page_pairs.contains(&(m.id, p.cid))
+                            && (p.state != MediaPageState::Completed.as_str()
+                                || missing_page_pairs.contains(&(m.id, p.cid))))
                 })
                 .collect();
             let preview_pages: Vec<&media_page::Model> = if pending_or_missing.is_empty() {
@@ -2375,5 +2447,285 @@ mod tests {
         let by_up = build_media_path(FilenameStyle::ByUp, &filename_ctx);
         assert_eq!(by_up.db_local_path, "Season Episode [BV17x411w7KC].mp4");
         assert!(!by_up.has_subdirs);
+    }
+
+    #[tokio::test]
+    async fn pull_recheck_never_redownloads_or_overwrites_ambiguous_sibling_page() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let requested_playurl_cids = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let req_cids_srv = requested_playurl_cids.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let origin = origin.clone();
+                let req_cids = req_cids_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let (content_type, body): (&str, Vec<u8>) = if path == "/x/frontend/finger/spi"
+                    {
+                        (
+                            "application/json",
+                            r#"{"code":0,"message":"0","data":{"b_3":"B3","b_4":"B4"}}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path == "/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket" {
+                        (
+                            "application/json",
+                            r#"{"code":0,"message":"0","data":{"ticket":"t","created_at":1,"ttl":3600}}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path == "/x/web-interface/nav" {
+                        (
+                            "application/json",
+                            r#"{"code":0,"data":{"isLogin":true,"mid":1,"uname":"Alice","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path == "/x/web-interface/wbi/view" {
+                        (
+                            "application/json",
+                            r#"{
+                                "code": 0,
+                                "data": {
+                                    "aid": 170001,
+                                    "bvid": "BV17x411w7KC",
+                                    "title": "TwoPart",
+                                    "owner": { "mid": 99, "name": "Up" },
+                                    "pages": [
+                                        { "cid": 1001, "page": 1, "part": "One", "duration": 10 },
+                                        { "cid": 1002, "page": 2, "part": "Two", "duration": 10 }
+                                    ]
+                                }
+                            }"#
+                            .as_bytes()
+                            .to_vec(),
+                        )
+                    } else if path == "/x/player/wbi/playurl" {
+                        for pair in query.split('&') {
+                            if let Some(("cid", val)) = pair.split_once('=')
+                                && let Ok(cid) = val.parse::<i64>()
+                            {
+                                req_cids.lock().unwrap().push(cid);
+                            }
+                        }
+                        let body = format!(
+                            r#"{{
+                                "code": 0,
+                                "data": {{
+                                    "quality": 80,
+                                    "dash": {{
+                                        "video": [{{
+                                            "id": 80,
+                                            "baseUrl": "{origin}/stream.m4s",
+                                            "backupUrl": [],
+                                            "mimeType": "video/mp4",
+                                            "codecs": "avc1.640028",
+                                            "bandwidth": 100000,
+                                            "width": 1920,
+                                            "height": 1080,
+                                            "codecid": 7
+                                        }}],
+                                        "audio": []
+                                    }}
+                                }}
+                            }}"#
+                        );
+                        ("application/json", body.into_bytes())
+                    } else if path == "/stream.m4s" {
+                        ("application/octet-stream", b"fresh-downloaded-p2".to_vec())
+                    } else {
+                        (
+                            "application/json",
+                            r#"{"code":0,"data":{}}"#.as_bytes().to_vec(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let dup_dir = out_dir.join("dup");
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=sess_valid; bili_jct=csrf".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 10,
+            name: "Set10".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 10,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+        db.upsert_ups([up::Model {
+            up_id: 99,
+            name: "Up".to_owned(),
+            state: UpState::Inactive.to_string(),
+            sync_complete: false,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_medias([media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "TwoPart".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+        db.upsert_owner_media_ups([media_up::Model {
+            id: 170_001,
+            up_id: 99,
+            from_up_feed: false,
+            is_owner: true,
+        }])
+        .await
+        .unwrap();
+        // Both P1 and P2 recorded at missing old paths:
+        // - P1 has TWO equally-scored untagged candidate files (so P1 is Ambiguous!), one of
+        //   which sits directly at the newly rendered Readable output path!
+        // - P2 has NO file on disk (genuinely Missing!).
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "One".to_owned(),
+            "missing_dir/old_p1.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1002,
+            2,
+            "Two".to_owned(),
+            "missing_dir/old_p2.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let p1_rendered = out_dir.join("Up - TwoPart - P01 One [BV17x411w7KC].mp4");
+        let p1_dup = dup_dir.join("Up - TwoPart - P01 One [BV17x411w7KC].mp4");
+        std::fs::write(&p1_rendered, b"DO_NOT_OVERWRITE_P1").unwrap();
+        std::fs::write(&p1_dup, b"DUPLICATE_COPY_P1!!").unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            mock_client_config(addr),
+        );
+
+        pull(
+            &ctx,
+            PullOptions {
+                output_dir: Some(out_dir.clone()),
+                recheck: true,
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // ONLY P2 (cid=1002) may have been requested/downloaded; P1 (cid=1001) MUST NOT!
+        assert_eq!(*requested_playurl_cids.lock().unwrap(), vec![1002]);
+        assert_eq!(
+            std::fs::read(&p1_rendered).unwrap(),
+            b"DO_NOT_OVERWRITE_P1",
+            "Ambiguous P1 candidate at output path must NEVER be overwritten"
+        );
+        let p2_rendered = out_dir.join("Up - TwoPart - P02 Two [BV17x411w7KC].mp4");
+        assert!(
+            p2_rendered.is_file(),
+            "Missing sibling P2 must be downloaded"
+        );
+
+        let pages = ctx.db.pages_for_media(170_001).await.unwrap();
+        assert_eq!(pages[0].cid, 1001);
+        assert_eq!(pages[0].state, MediaPageState::Completed.as_str());
+        assert_eq!(
+            pages[0].local_path.as_deref(),
+            Some("missing_dir/old_p1.mp4")
+        );
+        assert_eq!(pages[1].cid, 1002);
+        assert_eq!(pages[1].state, MediaPageState::Completed.as_str());
+        assert_eq!(
+            pages[1].local_path.as_deref(),
+            Some("Up - TwoPart - P02 Two [BV17x411w7KC].mp4")
+        );
+
+        server_handle.abort();
     }
 }

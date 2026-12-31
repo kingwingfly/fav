@@ -281,8 +281,16 @@ pub async fn reset(ctx: &AppContext, opts: MediaResetOptions) -> AppResult<()> {
             } else {
                 String::new()
             };
+            let unv_note = if rep.total_unverified_items() > 0 {
+                format!(
+                    ", {} unverified item(s) (probe cap; would preserve)",
+                    rep.total_unverified_items()
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "Dry run: found {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s){amb_note}; would reset {} media(s) to Pending.",
+                "Dry run: found {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s){amb_note}{unv_note}; would reset {} media(s) to Pending.",
                 rep.relocated.len(),
                 rep.missing_pages.len(),
                 rep.missing_legacy_ids.len(),
@@ -406,7 +414,15 @@ pub async fn reset(ctx: &AppContext, opts: MediaResetOptions) -> AppResult<()> {
                 paths.join(", ")
             );
         }
-        if rep.tag_probe_budget_exceeded {
+        if rep.total_unverified_items() > 0 {
+            warn!(
+                "Preserved {} unverified item(s) ({} page(s), {} legacy media(s)) without resetting because the container-tag probe cap ({} probes) was reached; run `fav doctor --deep` or `fav pull --recheck --deep` to verify remaining unclaimed files.",
+                rep.total_unverified_items(),
+                rep.unverified_pages.len(),
+                rep.unverified_legacy_ids.len(),
+                rep.tag_probes_performed
+            );
+        } else if rep.tag_probe_budget_exceeded {
             warn!(
                 "Container-tag probe cap reached ({} probes) on a large mixed directory; run `fav doctor --deep` to verify remaining unclaimed files.",
                 rep.tag_probes_performed

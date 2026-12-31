@@ -5,7 +5,7 @@ use sea_orm::{
     ColumnTrait as _, Condition, ConnectionTrait as _, DatabaseBackend, EntityTrait as _,
     IntoActiveModel as _, PaginatorTrait as _, QueryFilter as _, QueryOrder as _, QuerySelect as _,
     Statement, TransactionTrait as _,
-    sea_query::{Expr, OnConflict, Query},
+    sea_query::{Expr, ExprTrait as _, OnConflict, Query},
 };
 use serde::Serialize;
 
@@ -496,6 +496,59 @@ impl Db {
                 Condition::all()
                     .add(active_media_condition())
                     .add(Expr::exists(has_up).not()),
+            )
+            .order_by_asc(media::Column::Id)
+            .all(&self.conn)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Return active medias needing UP/owner metadata backfill:
+    /// - active medias with no `media_up` row at all, OR
+    /// - active medias with multiple `media_up` rows (`>= 2`) and no authoritative `is_owner = 1`
+    ///   row (e.g. migrated collaborations left ownerless by Migration #5).
+    pub async fn all_active_medias_needing_owner_backfill(&self) -> Result<Vec<media::Model>> {
+        let has_any_up = Query::select()
+            .expr(Expr::val(1))
+            .from(media_up::Entity)
+            .and_where(
+                Expr::col((media_up::Entity, media_up::Column::Id))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .to_owned();
+        let has_owner = Query::select()
+            .expr(Expr::val(1))
+            .from(media_up::Entity)
+            .and_where(
+                Expr::col((media_up::Entity, media_up::Column::Id))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .and_where(Expr::col((media_up::Entity, media_up::Column::IsOwner)).eq(true))
+            .to_owned();
+        let has_multiple_ups = Query::select()
+            .expr(Expr::val(1))
+            .from(media_up::Entity)
+            .and_where(
+                Expr::col((media_up::Entity, media_up::Column::Id))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .group_by_col((media_up::Entity, media_up::Column::Id))
+            .and_having(
+                Expr::col((media_up::Entity, media_up::Column::UpId))
+                    .count()
+                    .gte(2),
+            )
+            .to_owned();
+
+        media::Entity::find()
+            .filter(
+                Condition::all().add(active_media_condition()).add(
+                    Condition::any().add(Expr::exists(has_any_up).not()).add(
+                        Condition::all()
+                            .add(Expr::exists(has_multiple_ups))
+                            .add(Expr::exists(has_owner).not()),
+                    ),
+                ),
             )
             .order_by_asc(media::Column::Id)
             .all(&self.conn)

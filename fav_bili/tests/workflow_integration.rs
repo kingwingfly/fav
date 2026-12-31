@@ -4979,3 +4979,550 @@ async fn cli_binary_rename_dry_run_lock_free_apply_save_config_idempotent_and_no
     assert_eq!(idem_json["renamed"], 0);
     assert_eq!(idem_json["unchanged"], 1);
 }
+
+#[tokio::test]
+async fn rename_fetch_missing_meta_resolves_non_owner_multi_up_fallback() {
+    let mut state = MockState::default();
+    state
+        .accounts_by_sessdata
+        .insert("sess_ok".to_owned(), MockAccount::active(1001, "Alice"));
+    state.views.insert(
+        170_001,
+        MockViewResponse::Ok {
+            aid: 170_001,
+            bvid: "BV17x411w7KC".to_owned(),
+            title: "CollabVideo".to_owned(),
+            owner: MockUp {
+                mid: 20,
+                name: "RealOwner".to_owned(),
+            },
+            pages: vec![MockPage {
+                cid: 5001,
+                page: 1,
+                part: "P1".to_owned(),
+            }],
+        },
+    );
+    let server = MockBiliServer::start(state).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Workspace::new(tmp.path().join("ws"));
+    ws.ensure_dirs().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_account(account::Model {
+        account_id: 1001,
+        name: "Alice".to_owned(),
+        cookies: "SESSDATA=sess_ok; bili_jct=csrf".to_owned(),
+        state: AccountState::Active.to_string(),
+        refresh_token: None,
+    })
+    .await
+    .unwrap();
+    db.upsert_sets([set::Model {
+        set_id: 10,
+        name: "Main".to_owned(),
+        count: 1,
+        state: SetState::Active.to_string(),
+        kind: SetKind::Created.to_string(),
+        owner_mid: Some(1001),
+        sync_complete: true,
+        resume_page: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_set_accounts([set_account::Model {
+        set_id: 10,
+        account_id: 1001,
+    }])
+    .await
+    .unwrap();
+    db.upsert_ups([
+        up::Model {
+            up_id: 10,
+            name: "GuestStaff".to_owned(),
+            state: UpState::Inactive.to_string(),
+            sync_complete: false,
+            resume_page: None,
+        },
+        up::Model {
+            up_id: 20,
+            name: "RealOwner".to_owned(),
+            state: UpState::Inactive.to_string(),
+            sync_complete: false,
+            resume_page: None,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_medias([media::Model {
+        id: 170_001,
+        bv_id: "BV17x411w7KC".to_owned(),
+        title: "CollabVideo".to_owned(),
+        r#type: MediaType::Video.to_string(),
+        state: MediaState::Completed.to_string(),
+        retry_count: 0,
+        last_error: None,
+        updated_at: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_media_sets([media_set::Model {
+        id: 170_001,
+        set_id: 10,
+    }])
+    .await
+    .unwrap();
+    // Simulate a migrated multi-UP collaboration with NO authoritative owner (`is_owner == false`
+    // on both rows, while GuestStaff has `from_up_feed = true` so fallback ranking picks GuestStaff!).
+    db.upsert_media_ups([
+        media_up::Model {
+            id: 170_001,
+            up_id: 10,
+            from_up_feed: true,
+            is_owner: false,
+        },
+        media_up::Model {
+            id: 170_001,
+            up_id: 20,
+            from_up_feed: false,
+            is_owner: false,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let orig = out_dir.join("170001-CollabVideo.mp4");
+    std::fs::write(&orig, b"collab").unwrap();
+    let (sz, ino) = file_size_and_inode(&orig);
+    db.mark_page_completed(
+        170_001,
+        5001,
+        1,
+        "P1".to_owned(),
+        "170001-CollabVideo.mp4".to_owned(),
+        sz,
+        ino,
+    )
+    .await
+    .unwrap();
+
+    let ctx = AppContext::for_test(
+        ws,
+        Config::default(),
+        db,
+        Arc::new(MockMuxer::succeeding()),
+        server.client_config(),
+    );
+
+    // Pre-condition: fallback picks GuestStaff (`is_owner == false`).
+    let before_up = ctx
+        .db
+        .primary_up_infos_for_media_ids(&[170_001])
+        .await
+        .unwrap();
+    assert_eq!(before_up[&170_001].name, "GuestStaff");
+    assert!(!before_up[&170_001].is_owner);
+
+    // F16: `--fetch-missing-meta` fetches `/view` because `is_owner == false`, persists
+    // `RealOwner` with `is_owner == true`, and renames using `RealOwner`!
+    let rep = rename_with_report(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.renamed, 1);
+    assert!(
+        out_dir
+            .join("RealOwner - CollabVideo [BV17x411w7KC].mp4")
+            .is_file()
+    );
+    let after_up = ctx
+        .db
+        .primary_up_infos_for_media_ids(&[170_001])
+        .await
+        .unwrap();
+    assert_eq!(after_up[&170_001].up_id, 20);
+    assert_eq!(after_up[&170_001].name, "RealOwner");
+    assert!(after_up[&170_001].is_owner);
+}
+
+#[tokio::test]
+async fn rename_legacy_backfill_persists_unmatched_and_conflicted_sibling_pages_transactionally() {
+    use fav_bili::action::rename::ConflictPolicy;
+
+    let mut state = MockState::default();
+    state
+        .accounts_by_sessdata
+        .insert("sess_ok".to_owned(), MockAccount::active(1001, "Alice"));
+    // Media 170001: partial legacy backfill (only P1 exists on disk, P2 missing!)
+    state.views.insert(
+        170_001,
+        MockViewResponse::Ok {
+            aid: 170_001,
+            bvid: "BV17x411w7KC".to_owned(),
+            title: "PartialCourse".to_owned(),
+            owner: MockUp {
+                mid: 700,
+                name: "Teacher".to_owned(),
+            },
+            pages: vec![
+                MockPage {
+                    cid: 5001,
+                    page: 1,
+                    part: "Intro".to_owned(),
+                },
+                MockPage {
+                    cid: 5002,
+                    page: 2,
+                    part: "Advanced".to_owned(),
+                },
+            ],
+        },
+    );
+    // Media 455017605: complete legacy match (P1 & P2 on disk), but P2 hits external conflict!
+    state.views.insert(
+        455_017_605,
+        MockViewResponse::Ok {
+            aid: 455_017_605,
+            bvid: "BV1Q541167Qg".to_owned(),
+            title: "ConflictCourse".to_owned(),
+            owner: MockUp {
+                mid: 700,
+                name: "Teacher".to_owned(),
+            },
+            pages: vec![
+                MockPage {
+                    cid: 6001,
+                    page: 1,
+                    part: "One".to_owned(),
+                },
+                MockPage {
+                    cid: 6002,
+                    page: 2,
+                    part: "Two".to_owned(),
+                },
+            ],
+        },
+    );
+
+    let server = MockBiliServer::start(state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Workspace::new(tmp.path().join("ws"));
+    ws.ensure_dirs().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_account(account::Model {
+        account_id: 1001,
+        name: "Alice".to_owned(),
+        cookies: "SESSDATA=sess_ok; bili_jct=csrf".to_owned(),
+        state: AccountState::Active.to_string(),
+        refresh_token: None,
+    })
+    .await
+    .unwrap();
+    db.upsert_sets([set::Model {
+        set_id: 10,
+        name: "Main".to_owned(),
+        count: 2,
+        state: SetState::Active.to_string(),
+        kind: SetKind::Created.to_string(),
+        owner_mid: Some(1001),
+        sync_complete: true,
+        resume_page: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_set_accounts([set_account::Model {
+        set_id: 10,
+        account_id: 1001,
+    }])
+    .await
+    .unwrap();
+    db.upsert_medias([
+        media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "PartialCourse".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        },
+        media::Model {
+            id: 455_017_605,
+            bv_id: "BV1Q541167Qg".to_owned(),
+            title: "ConflictCourse".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_media_sets([
+        media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        },
+        media_set::Model {
+            id: 455_017_605,
+            set_id: 10,
+        },
+    ])
+    .await
+    .unwrap();
+
+    // Disk files:
+    // - 170001: ONLY P1 with explicit `(1)` marker (P2 missing on disk!)
+    std::fs::write(out_dir.join("170001-PartialCourse(1)-Intro.mp4"), b"p1").unwrap();
+    // - 455017605: BOTH P1 and P2 on disk, PLUS an empty placeholder blocking P2's Readable target
+    //   (0-byte files are skipped by `DiskIndex::scan` so reconcile does not treat it as a duplicate
+    //   copy of P2, while the rename planner still detects it as an occupied destination conflict!).
+    std::fs::write(out_dir.join("455017605-ConflictCourse(1)-One.mp4"), b"c1").unwrap();
+    let c2_orig = out_dir.join("455017605-ConflictCourse(2)-Two.mp4");
+    std::fs::write(&c2_orig, b"c2").unwrap();
+    std::fs::write(
+        out_dir.join("Teacher - ConflictCourse - P02 Two [BV1Q541167Qg].mp4"),
+        b"",
+    )
+    .unwrap();
+
+    let ctx = AppContext::for_test(
+        ws,
+        Config::default(),
+        db,
+        Arc::new(MockMuxer::succeeding()),
+        server.client_config(),
+    );
+
+    let rep = rename_with_report(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            on_conflict: ConflictPolicy::Skip,
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.renamed, 2);
+    assert_eq!(rep.skipped_conflict, 1);
+
+    // F19 Case 1: 170001 now has BOTH P1 (`Completed` at new path) AND P2 (`Pending` with `None`),
+    // AND `media.state` transitioned to `Pending` so `pull` knows P2 still needs downloading!
+    let p_partial = ctx.db.pages_for_media(170_001).await.unwrap();
+    assert_eq!(p_partial.len(), 2);
+    assert_eq!(p_partial[0].cid, 5001);
+    assert_eq!(p_partial[0].state, MediaPageState::Completed.as_str());
+    assert_eq!(
+        p_partial[0].local_path.as_deref(),
+        Some("Teacher - PartialCourse - P01 Intro [BV17x411w7KC].mp4")
+    );
+    assert_eq!(p_partial[1].cid, 5002);
+    assert_eq!(p_partial[1].state, MediaPageState::Pending.as_str());
+    assert_eq!(p_partial[1].local_path, None);
+    assert_eq!(
+        ctx.db.get_media(170_001).await.unwrap().state,
+        MediaState::Pending.as_str(),
+        "F19: partial legacy backfill must transition media.state to Pending"
+    );
+
+    // F19 Case 2: 455017605 had P1 renamed and P2 skipped by conflict -> BOTH P1 and P2 MUST be
+    // tracked in `media_page` (P1 at new path, P2 at untouched old path), never orphaning P2!
+    let p_conflict = ctx.db.pages_for_media(455_017_605).await.unwrap();
+    assert_eq!(p_conflict.len(), 2);
+    assert_eq!(p_conflict[0].cid, 6001);
+    assert_eq!(p_conflict[0].state, MediaPageState::Completed.as_str());
+    assert_eq!(
+        p_conflict[0].local_path.as_deref(),
+        Some("Teacher - ConflictCourse - P01 One [BV1Q541167Qg].mp4")
+    );
+    assert_eq!(p_conflict[1].cid, 6002);
+    assert_eq!(p_conflict[1].state, MediaPageState::Completed.as_str());
+    assert_eq!(
+        p_conflict[1].local_path.as_deref(),
+        Some("455017605-ConflictCourse(2)-Two.mp4")
+    );
+    assert!(c2_orig.is_file());
+    assert_eq!(
+        ctx.db.get_media(455_017_605).await.unwrap().state,
+        MediaState::Completed.as_str()
+    );
+}
+
+#[tokio::test]
+async fn rename_fetch_missing_meta_disambiguates_ambiguous_legacy_files_via_cid_tags() {
+    use fav_bili::downloader::format_comment_tag;
+
+    let mut state = MockState::default();
+    state
+        .accounts_by_sessdata
+        .insert("sess_ok".to_owned(), MockAccount::active(1001, "Alice"));
+    state.views.insert(
+        170_001,
+        MockViewResponse::Ok {
+            aid: 170_001,
+            bvid: "BV17x411w7KC".to_owned(),
+            title: "TaggedSeries".to_owned(),
+            owner: MockUp {
+                mid: 700,
+                name: "Creator".to_owned(),
+            },
+            pages: vec![
+                MockPage {
+                    cid: 5001,
+                    page: 1,
+                    part: "First".to_owned(),
+                },
+                MockPage {
+                    cid: 5002,
+                    page: 2,
+                    part: "Second".to_owned(),
+                },
+            ],
+        },
+    );
+
+    let server = MockBiliServer::start(state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Workspace::new(tmp.path().join("ws"));
+    ws.ensure_dirs().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_account(account::Model {
+        account_id: 1001,
+        name: "Alice".to_owned(),
+        cookies: "SESSDATA=sess_ok; bili_jct=csrf".to_owned(),
+        state: AccountState::Active.to_string(),
+        refresh_token: None,
+    })
+    .await
+    .unwrap();
+    db.upsert_sets([set::Model {
+        set_id: 10,
+        name: "Main".to_owned(),
+        count: 1,
+        state: SetState::Active.to_string(),
+        kind: SetKind::Created.to_string(),
+        owner_mid: Some(1001),
+        sync_complete: true,
+        resume_page: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_set_accounts([set_account::Model {
+        set_id: 10,
+        account_id: 1001,
+    }])
+    .await
+    .unwrap();
+    db.upsert_medias([media::Model {
+        id: 170_001,
+        bv_id: "BV17x411w7KC".to_owned(),
+        title: "TaggedSeries".to_owned(),
+        r#type: MediaType::Video.to_string(),
+        state: MediaState::Completed.to_string(),
+        retry_count: 0,
+        last_error: None,
+        updated_at: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_media_sets([media_set::Model {
+        id: 170_001,
+        set_id: 10,
+    }])
+    .await
+    .unwrap();
+
+    // Two markerless legacy files carrying the same BVID and distinct valid container CID tags!
+    let f_a = out_dir.join("clip_alpha [BV17x411w7KC].mp4");
+    let f_b = out_dir.join("clip_beta [BV17x411w7KC].mp4");
+    std::fs::write(
+        &f_a,
+        format!("mock-mp4\n{}\n", format_comment_tag(170_001, 5001)).as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        &f_b,
+        format!("mock-mp4\n{}\n", format_comment_tag(170_001, 5002)).as_bytes(),
+    )
+    .unwrap();
+
+    let ctx = AppContext::for_test(
+        ws,
+        Config::default(),
+        db,
+        Arc::new(MockMuxer::succeeding()),
+        server.client_config(),
+    );
+
+    // 1. Offline dry-run: reconcile puts 170001 into `ambiguous_legacy_ids` -> `SkippedAmbiguous`.
+    let offline = rename_with_report(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: false,
+            output_dir: Some(out_dir.clone()),
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(offline.skipped_ambiguous, 1);
+    assert_eq!(offline.planned, 0);
+
+    // 2. F20: `--fetch-missing-meta --apply` fetches `/view` for `ambiguous_legacy_ids`,
+    //    disambiguates both files 1-to-1 via CID tags, backfills BOTH `media_page` rows, and
+    //    renames them cleanly!
+    let online = rename_with_report(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(online.skipped_ambiguous, 0);
+    assert_eq!(online.renamed, 2);
+    assert!(!f_a.exists() && !f_b.exists());
+    assert!(
+        out_dir
+            .join("Creator - TaggedSeries - P01 First [BV17x411w7KC].mp4")
+            .is_file()
+    );
+    assert!(
+        out_dir
+            .join("Creator - TaggedSeries - P02 Second [BV17x411w7KC].mp4")
+            .is_file()
+    );
+    let pages = ctx.db.pages_for_media(170_001).await.unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].cid, 5001);
+    assert_eq!(pages[1].cid, 5002);
+}
