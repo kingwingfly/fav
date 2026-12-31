@@ -339,20 +339,11 @@ async fn run_read_comment_tag_with_bin(
     timeout: Duration,
 ) -> Result<Option<String>> {
     let mut cmd = Command::new(ffprobe_bin);
-    cmd.args([
-        "-v",
-        "error",
-        "-show_entries",
-        "format_tags=comment:stream_tags=comment",
-        "-of",
-        "default=nw=1:nk=1",
-        "-i",
-    ])
-    .arg(ffmpeg_safe_path(path).as_ref())
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(build_ffprobe_args(path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -443,15 +434,28 @@ fn ffmpeg_safe_path(path: &Path) -> Cow<'_, Path> {
     }
 }
 
+fn build_ffprobe_args(path: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-v"),
+        OsString::from("error"),
+        OsString::from("-show_entries"),
+        OsString::from("format_tags=comment:stream_tags=comment"),
+        OsString::from("-of"),
+        OsString::from("default=nw=1:nk=1"),
+        OsString::from("-i"),
+        ffmpeg_safe_path(path).into_owned().into_os_string(),
+    ]
+}
+
 fn is_hevc_codec(codec: Option<&str>) -> bool {
     codec.is_some_and(|c| {
         let lc = c.trim().to_ascii_lowercase();
         lc.starts_with("hev1")
             || lc.starts_with("hvc1")
             || lc == "hevc"
+            || lc.starts_with("hevc.")
             || lc == "h265"
             || lc == "h.265"
-            || lc.contains("hevc")
     })
 }
 
@@ -588,7 +592,8 @@ fn uses_faststart(output: &Path) -> bool {
 fn ffmpeg_format_for_output(output: &Path) -> Option<&'static str> {
     let ext = output.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "mp4" | "m4a" | "mov" => Some("mp4"),
+        "mp4" | "m4a" => Some("mp4"),
+        "mov" => Some("mov"),
         "mkv" => Some("matroska"),
         "webm" => Some("webm"),
         "flac" => Some("flac"),
@@ -1299,10 +1304,7 @@ mod tests {
             ffmpeg_safe_path(Path::new("file:a.mp4")).as_ref(),
             Path::new("./file:a.mp4")
         );
-        assert_eq!(
-            ffmpeg_safe_path(Path::new("-")).as_ref(),
-            Path::new("./-")
-        );
+        assert_eq!(ffmpeg_safe_path(Path::new("-")).as_ref(), Path::new("./-"));
         assert_eq!(
             ffmpeg_safe_path(Path::new("./-foo.mp4")).as_ref(),
             Path::new("./-foo.mp4")
@@ -1318,11 +1320,39 @@ mod tests {
     }
 
     #[test]
+    fn build_ffprobe_args_uses_i_flag_and_normalizes_relative_paths() {
+        let check = |input: &str, expected: PathBuf| {
+            let args: Vec<String> = build_ffprobe_args(Path::new(input))
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let expected_str = expected.to_string_lossy().into_owned();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "-i" && w[1] == expected_str),
+                "expected -i {expected_str} for input '{input}', got {args:?}"
+            );
+            assert_eq!(args.last().map(String::as_str), Some(expected_str.as_str()));
+        };
+
+        check("-foo.mp4", Path::new(".").join("-foo.mp4"));
+        check("-", Path::new(".").join("-"));
+        check(
+            "proto:dir/a,b.mp4",
+            Path::new(".").join("proto:dir/a,b.mp4"),
+        );
+        check("file,a.mp4", Path::new(".").join("file,a.mp4"));
+        check("./-foo.mp4", PathBuf::from("./-foo.mp4"));
+        check("/abs/-foo.mp4", PathBuf::from("/abs/-foo.mp4"));
+    }
+
+    #[test]
     fn is_hevc_codec_matches_hevc_only_and_excludes_avc_av1_dovi() {
         for yes in [
             "hev1.1.6.L120.90",
             "hvc1.1.6.L120.90",
             "hevc",
+            "hevc.1.6.L120.90",
             "H265",
             "h.265",
         ] {
@@ -1333,6 +1363,8 @@ mod tests {
             Some("av01.0.08M.08"),
             Some("dvh1.05.06"),
             Some("dvhe.05.06"),
+            Some("dolby-hevc"),
+            Some("dvhe/hevc"),
             Some(""),
             None,
         ] {
@@ -1349,12 +1381,21 @@ mod tests {
                 .collect()
         };
 
-        let contains_pair = |args: &[String], k: &str, v: &str| {
-            args.windows(2).any(|w| w[0] == k && w[1] == v)
-        };
+        let contains_pair =
+            |args: &[String], k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
 
-        // HEVC .mp4 and .mov emit -tag:v hvc1 and -movflags +faststart.
-        for ext in ["mp4", "mov"] {
+        let expected_in_v = Path::new(".")
+            .join("-in.mp4")
+            .to_string_lossy()
+            .into_owned();
+        let expected_in_a = Path::new(".").join("a.m4a").to_string_lossy().into_owned();
+        let expected_part = Path::new(".")
+            .join("-out/.fav-mux.part")
+            .to_string_lossy()
+            .into_owned();
+
+        // HEVC .mp4 and .mov emit -tag:v hvc1, -movflags +faststart, and matching -f format.
+        for (ext, expected_fmt) in [("mp4", "mp4"), ("mov", "mov")] {
             let req = MuxRequest {
                 video: Some(PathBuf::from("-in.mp4")),
                 audio: Some(PathBuf::from("a.m4a")),
@@ -1363,14 +1404,24 @@ mod tests {
                 ..Default::default()
             };
             let args = args_str(&req, Path::new("-out/.fav-mux.part"));
-            assert!(contains_pair(&args, "-tag:v", "hvc1"), "missing hvc1: {args:?}");
+            assert!(
+                contains_pair(&args, "-tag:v", "hvc1"),
+                "missing hvc1: {args:?}"
+            );
             assert!(
                 contains_pair(&args, "-movflags", "+faststart"),
                 "missing faststart: {args:?}"
             );
-            assert!(contains_pair(&args, "-i", "./-in.mp4"), "args: {args:?}");
-            assert!(contains_pair(&args, "-i", "./a.m4a"), "args: {args:?}");
-            assert_eq!(args.last().map(String::as_str), Some("./-out/.fav-mux.part"));
+            assert!(
+                contains_pair(&args, "-f", expected_fmt),
+                "expected -f {expected_fmt} for .{ext}: {args:?}"
+            );
+            assert!(contains_pair(&args, "-i", &expected_in_v), "args: {args:?}");
+            assert!(contains_pair(&args, "-i", &expected_in_a), "args: {args:?}");
+            assert_eq!(
+                args.last().map(String::as_str),
+                Some(expected_part.as_str())
+            );
         }
 
         // AVC, AV1, and Dolby Vision .mp4 omit -tag:v hvc1.
@@ -1387,7 +1438,41 @@ mod tests {
                 "codec {codec} must not get hvc1: {args:?}"
             );
             assert!(contains_pair(&args, "-movflags", "+faststart"));
+            assert!(contains_pair(&args, "-f", "mp4"));
         }
+
+        // Audio-only copy/M4a and non-video requests omit -tag:v hvc1 and match container format.
+        for (ext, expected_fmt, expect_faststart) in [
+            ("m4a", "mp4", true),
+            ("mov", "mov", true),
+            ("flac", "flac", false),
+        ] {
+            let req = MuxRequest {
+                audio: Some(PathBuf::from("a.m4a")),
+                output: PathBuf::from(format!("out.{ext}")),
+                audio_format: Some(AudioFormat::Copy),
+                source_video_codec: Some("hev1.1.6.L120.90".to_owned()),
+                ..Default::default()
+            };
+            let args = args_str(&req, Path::new(".fav-mux.part"));
+            assert!(!contains_pair(&args, "-tag:v", "hvc1"));
+            assert_eq!(
+                contains_pair(&args, "-movflags", "+faststart"),
+                expect_faststart
+            );
+            assert!(contains_pair(&args, "-f", expected_fmt));
+        }
+
+        let audio_only_no_fmt = MuxRequest {
+            video: None,
+            audio: Some(PathBuf::from("a.m4a")),
+            output: PathBuf::from("out.mp4"),
+            source_video_codec: Some("hev1.1.6.L120.90".to_owned()),
+            ..Default::default()
+        };
+        let audio_only_args = args_str(&audio_only_no_fmt, Path::new(".fav-mux.part"));
+        assert!(!contains_pair(&audio_only_args, "-tag:v", "hvc1"));
+        assert!(contains_pair(&audio_only_args, "-movflags", "+faststart"));
 
         // HEVC .mkv omits both -tag:v hvc1 and -movflags +faststart.
         let mkv_req = MuxRequest {
@@ -1399,5 +1484,6 @@ mod tests {
         let mkv_args = args_str(&mkv_req, Path::new(".fav-mux.part"));
         assert!(!contains_pair(&mkv_args, "-tag:v", "hvc1"));
         assert!(!contains_pair(&mkv_args, "-movflags", "+faststart"));
+        assert!(contains_pair(&mkv_args, "-f", "matroska"));
     }
 }

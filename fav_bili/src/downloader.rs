@@ -143,7 +143,9 @@ fn video_codec_hint(stream: &DashStream) -> Option<String> {
     } else {
         match stream.codecid {
             7 => Some("avc".to_string()),
-            12 => Some("hevc".to_string()),
+            // Bilibili Dolby Vision (`id == 126`) also reports `codecid == 12`; avoid
+            // forcing `hvc1` when `codecs` is missing so `dvh1`/`dvhe` tags are preserved.
+            12 if stream.id != 126 => Some("hevc".to_string()),
             13 => Some("av1".to_string()),
             _ => None,
         }
@@ -916,8 +918,8 @@ mod tests {
 
     #[test]
     fn video_codec_hint_prefers_codecs_and_falls_back_to_codecid() {
-        let mk = |codecs: &str, codecid: u32| DashStream {
-            id: 80,
+        let mk = |id: u32, codecs: &str, codecid: u32| DashStream {
+            id,
             base_url: url::Url::parse("https://cdn.example/v.m4s").unwrap(),
             backup_url: vec![],
             mime_type: "video/mp4".to_string(),
@@ -929,17 +931,248 @@ mod tests {
         };
 
         assert_eq!(
-            video_codec_hint(&mk("hev1.1.6.L120.90", 12)).as_deref(),
+            video_codec_hint(&mk(80, "hev1.1.6.L120.90", 12)).as_deref(),
             Some("hev1.1.6.L120.90")
         );
-        assert_eq!(video_codec_hint(&mk("", 12)).as_deref(), Some("hevc"));
+        assert_eq!(video_codec_hint(&mk(80, "", 12)).as_deref(), Some("hevc"));
         assert_eq!(
-            video_codec_hint(&mk("dvh1.05.06", 12)).as_deref(),
+            video_codec_hint(&mk(126, "dvh1.05.06", 12)).as_deref(),
             Some("dvh1.05.06")
         );
-        assert_eq!(video_codec_hint(&mk("", 7)).as_deref(), Some("avc"));
-        assert_eq!(video_codec_hint(&mk("", 13)).as_deref(), Some("av1"));
-        assert_eq!(video_codec_hint(&mk("  ", 99)), None);
+        // Dolby Vision (`id == 126`) with empty `codecs` must not fall back to `hevc`.
+        assert_eq!(video_codec_hint(&mk(126, "", 12)), None);
+        assert_eq!(video_codec_hint(&mk(126, "  ", 12)), None);
+        assert_eq!(video_codec_hint(&mk(80, "", 7)).as_deref(), Some("avc"));
+        assert_eq!(video_codec_hint(&mk(80, "", 13)).as_deref(), Some("av1"));
+        assert_eq!(video_codec_hint(&mk(80, "  ", 99)), None);
+    }
+
+    #[tokio::test]
+    async fn download_and_mux_page_wires_source_video_codec_to_muxer() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        use crate::{
+            api::BiliClientConfig,
+            muxer::test_support::MockMuxer,
+            response::{Dash, Durl},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let payload = b"fake-stream-bytes";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let tmp_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let client = BiliClient::with_config("", BiliClientConfig::default()).unwrap();
+        let muxer = MockMuxer::succeeding();
+        let target = PageTarget {
+            aid: 42,
+            bv_id: "BV1xx411c7mD",
+            title: "Codec Wiring Test",
+            cid: 1001,
+            page: 1,
+            part: "",
+            only_one_page: true,
+        };
+        let mk_stream = |id: u32, path: &str, mime: &str, codecs: &str, codecid: u32| DashStream {
+            id,
+            base_url: url::Url::parse(&format!("http://{addr}{path}")).unwrap(),
+            backup_url: vec![],
+            mime_type: mime.to_string(),
+            codecs: codecs.to_string(),
+            bandwidth: 1_000_000,
+            width: 1920,
+            height: 1080,
+            codecid,
+        };
+        let audio = mk_stream(30280, "/a.m4s", "audio/mp4", "mp4a.40.2", 0);
+
+        let default_params = StreamDownloadParams {
+            ephemeral_staging: true,
+            ..Default::default()
+        };
+
+        // 1. DASH HEVC with explicit codecs string.
+        download_and_mux_page(
+            &client,
+            &muxer,
+            &target,
+            DashData {
+                quality: 80,
+                dash: Some(Dash {
+                    video: vec![mk_stream(
+                        80,
+                        "/v1.m4s",
+                        "video/mp4",
+                        "hev1.1.6.L120.90",
+                        12,
+                    )],
+                    audio: vec![audio.clone()],
+                    ..Default::default()
+                }),
+                durl: vec![],
+                accept_quality: vec![],
+                accept_description: vec![],
+            },
+            &out_dir,
+            &tmp_dir,
+            &default_params,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 2. DASH HEVC with empty codecs falls back via codecid == 12.
+        download_and_mux_page(
+            &client,
+            &muxer,
+            &target,
+            DashData {
+                quality: 80,
+                dash: Some(Dash {
+                    video: vec![mk_stream(80, "/v2.m4s", "video/mp4", "", 12)],
+                    audio: vec![audio.clone()],
+                    ..Default::default()
+                }),
+                durl: vec![],
+                accept_quality: vec![],
+                accept_description: vec![],
+            },
+            &out_dir,
+            &tmp_dir,
+            &default_params,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 3. DASH Dolby Vision (id == 126) with empty codecs does NOT fall back to "hevc".
+        download_and_mux_page(
+            &client,
+            &muxer,
+            &target,
+            DashData {
+                quality: 126,
+                dash: Some(Dash {
+                    video: vec![mk_stream(126, "/v3.m4s", "video/mp4", "", 12)],
+                    audio: vec![audio.clone()],
+                    ..Default::default()
+                }),
+                durl: vec![],
+                accept_quality: vec![],
+                accept_description: vec![],
+            },
+            &out_dir,
+            &tmp_dir,
+            &default_params,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 4. DASH --sound-only omits video and source_video_codec.
+        let sound_only_params = StreamDownloadParams {
+            sound_only: true,
+            ephemeral_staging: true,
+            ..Default::default()
+        };
+        download_and_mux_page(
+            &client,
+            &muxer,
+            &target,
+            DashData {
+                quality: 80,
+                dash: Some(Dash {
+                    video: vec![mk_stream(
+                        80,
+                        "/v4.m4s",
+                        "video/mp4",
+                        "hev1.1.6.L120.90",
+                        12,
+                    )],
+                    audio: vec![audio],
+                    ..Default::default()
+                }),
+                durl: vec![],
+                accept_quality: vec![],
+                accept_description: vec![],
+            },
+            &out_dir,
+            &tmp_dir,
+            &sound_only_params,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 5. Legacy durl fallback leaves source_video_codec as None.
+        download_and_mux_page(
+            &client,
+            &muxer,
+            &target,
+            DashData {
+                quality: 80,
+                dash: None,
+                durl: vec![Durl {
+                    url: url::Url::parse(&format!("http://{addr}/durl.mp4")).unwrap(),
+                    backup_url: vec![],
+                    size: 17,
+                }],
+                accept_quality: vec![],
+                accept_description: vec![],
+            },
+            &out_dir,
+            &tmp_dir,
+            &default_params,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        server.abort();
+
+        let reqs = muxer.requests();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(
+            reqs[0].source_video_codec.as_deref(),
+            Some("hev1.1.6.L120.90")
+        );
+        assert_eq!(reqs[0].source_audio_codec.as_deref(), Some("mp4a.40.2"));
+        assert_eq!(reqs[1].source_video_codec.as_deref(), Some("hevc"));
+        assert_eq!(reqs[2].source_video_codec, None);
+        assert_eq!(reqs[3].video, None);
+        assert_eq!(reqs[3].source_video_codec, None);
+        assert_eq!(reqs[4].source_video_codec, None);
     }
 
     #[test]
@@ -951,7 +1184,10 @@ mod tests {
         ] {
             let name = build_safe_filename(42, title, 1, part, only_one, "mp4");
             assert!(name.starts_with("42-"), "name: {name}");
-            assert!(!name.starts_with('-'), "name must not start with '-': {name}");
+            assert!(
+                !name.starts_with('-'),
+                "name must not start with '-': {name}"
+            );
             assert!(name.ends_with(".mp4"), "name: {name}");
             assert!(name.len() <= MAX_FILENAME_BYTES, "name too long: {name}");
             if !only_one {

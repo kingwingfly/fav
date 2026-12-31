@@ -429,6 +429,9 @@ async fn real_ffmpeg_audio_only_formats_durl_vn_and_comment_tag_roundtrip() {
             Some(*tag),
             "comment tag roundtrip failed for {name}"
         );
+        if out.extension().and_then(|e| e.to_str()) == Some("m4a") {
+            assert_moov_before_mdat(&out);
+        }
     }
 
     // 3. Legacy `durl` dual-stream MP4 with `-vn` audio extraction (copy + mp3).
@@ -472,6 +475,9 @@ async fn real_ffmpeg_audio_only_formats_durl_vn_and_comment_tag_roundtrip() {
             muxer.read_comment_tag(&out).await.unwrap().as_deref(),
             Some(tag)
         );
+        if out.extension().and_then(|e| e.to_str()) == Some("m4a") {
+            assert_moov_before_mdat(&out);
+        }
     }
 
     assert!(
@@ -485,6 +491,7 @@ fn assert_moov_before_mdat(path: &Path) {
     let mut offset = 0usize;
     let mut moov_pos: Option<usize> = None;
     let mut mdat_pos: Option<usize> = None;
+    let mut has_moof = false;
     while offset + 8 <= bytes.len() {
         let size = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as u64;
         let box_type = &bytes[offset + 4..offset + 8];
@@ -492,6 +499,8 @@ fn assert_moov_before_mdat(path: &Path) {
             moov_pos = Some(offset);
         } else if box_type == b"mdat" && mdat_pos.is_none() {
             mdat_pos = Some(offset);
+        } else if box_type == b"moof" {
+            has_moof = true;
         }
         let header_step = match size {
             0 => break,
@@ -503,7 +512,8 @@ fn assert_moov_before_mdat(path: &Path) {
             }
             n => n,
         };
-        if header_step < 8 {
+        let min_size = if size == 1 { 16 } else { 8 };
+        if header_step < min_size {
             break;
         }
         let next = offset.saturating_add(usize::try_from(header_step).unwrap_or(usize::MAX));
@@ -512,6 +522,11 @@ fn assert_moov_before_mdat(path: &Path) {
         }
         offset = next;
     }
+    assert!(
+        !has_moof,
+        "expected non-fragmented faststart container without moof box in {}",
+        path.display()
+    );
     let moov = moov_pos.unwrap_or_else(|| panic!("missing moov box in {}", path.display()));
     let mdat = mdat_pos.unwrap_or_else(|| panic!("missing mdat box in {}", path.display()));
     assert!(
@@ -524,7 +539,7 @@ fn assert_moov_before_mdat(path: &Path) {
 #[tokio::test]
 async fn real_ffmpeg_hevc_mp4_sets_hvc1_tag_and_faststart_while_avc_keeps_avc1() {
     let tmp = tempfile::tempdir().unwrap();
-    let (_mpeg4_v, audio) = common::generate_tiny_av_streams(tmp.path());
+    let (avc_in, audio) = common::generate_tiny_av_streams(tmp.path());
     let output_dir = tmp.path().join("out");
     std::fs::create_dir_all(&output_dir).unwrap();
 
@@ -556,16 +571,18 @@ async fn real_ffmpeg_hevc_mp4_sets_hvc1_tag_and_faststart_while_avc_keeps_avc1()
 
     let muxer = FfmpegMuxer::new(None);
     let hevc_out = output_dir.join("out_hevc.mp4");
+    let hevc_tag_comment = "fav:aid=71;cid=72";
     muxer
         .mux(MuxRequest {
-            video: Some(hevc_in),
+            video: Some(hevc_in.clone()),
             audio: Some(audio.clone()),
             output: hevc_out.clone(),
             source_video_codec: Some("hev1.1.6.L120.90".to_owned()),
+            metadata_comment: Some(hevc_tag_comment.to_owned()),
             ..Default::default()
         })
         .await
-        .expect("HEVC mux should succeed");
+        .expect("HEVC MP4 mux should succeed");
 
     assert!(
         ffprobe_stream_entries(&hevc_out, "stream=codec_name")
@@ -589,27 +606,65 @@ async fn real_ffmpeg_hevc_mp4_sets_hvc1_tag_and_faststart_while_avc_keeps_avc1()
     assert!(hevc_tag.status.success());
     assert_eq!(String::from_utf8_lossy(&hevc_tag.stdout).trim(), "hvc1");
     assert_moov_before_mdat(&hevc_out);
+    assert_eq!(
+        muxer.read_comment_tag(&hevc_out).await.unwrap().as_deref(),
+        Some(hevc_tag_comment)
+    );
 
-    // Generate a tiny H.264 stream and ensure AVC keeps avc1 (not rewritten to hvc1).
-    let avc_in = tmp.path().join("in_avc1.mp4");
-    let avc_gen = Command::new("ffmpeg")
+    // Mux the same HEVC stream to `.mov` and verify real QuickTime MOV (`-f mov`), `hvc1`,
+    // `+faststart`, and comment roundtrip.
+    let mov_out = output_dir.join("out_hevc.mov");
+    let mov_comment = "fav:aid=73;cid=74";
+    muxer
+        .mux(MuxRequest {
+            video: Some(hevc_in),
+            audio: Some(audio.clone()),
+            output: mov_out.clone(),
+            source_video_codec: Some("hev1.1.6.L120.90".to_owned()),
+            metadata_comment: Some(mov_comment.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("HEVC MOV mux should succeed");
+
+    let mov_tag = Command::new("ffprobe")
         .args([
-            "-hide_banner",
-            "-loglevel",
+            "-v",
             "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=64x64:d=0.2",
-            "-c:v",
-            "libx264",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_tag_string",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
         ])
-        .arg(&avc_in)
-        .status()
-        .expect("run ffmpeg to generate avc1 sample");
-    assert!(avc_gen.success(), "ffmpeg failed generating avc1 sample");
+        .arg(&mov_out)
+        .output()
+        .expect("ffprobe mov hevc tag");
+    assert!(mov_tag.status.success());
+    assert_eq!(String::from_utf8_lossy(&mov_tag.stdout).trim(), "hvc1");
 
+    let mov_brand = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags=major_brand",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&mov_out)
+        .output()
+        .expect("ffprobe mov major_brand");
+    assert!(mov_brand.status.success());
+    assert_eq!(String::from_utf8_lossy(&mov_brand.stdout).trim(), "qt");
+    assert_moov_before_mdat(&mov_out);
+    assert_eq!(
+        muxer.read_comment_tag(&mov_out).await.unwrap().as_deref(),
+        Some(mov_comment)
+    );
+
+    // Reuse the H.264 stream from `common::generate_tiny_av_streams` and ensure AVC keeps `avc1`.
     let avc_out = output_dir.join("out_avc.mp4");
     muxer
         .mux(MuxRequest {
@@ -692,7 +747,8 @@ async fn real_ffmpeg_mux_and_ffprobe_handle_special_dash_and_punctuation_paths()
         );
     }
 
-    let safe_name = fav_bili::downloader::build_safe_filename(42, "-50℃ 标题", 1, "-P1", false, "mp4");
+    let safe_name =
+        fav_bili::downloader::build_safe_filename(42, "-50℃ 标题", 1, "-P1", false, "mp4");
     let safe_out = dash_dir.join(&safe_name);
     muxer
         .mux(MuxRequest {
@@ -709,4 +765,197 @@ async fn real_ffmpeg_mux_and_ffprobe_handle_special_dash_and_punctuation_paths()
         muxer.read_comment_tag(&safe_out).await.unwrap().as_deref(),
         Some(tag)
     );
+}
+
+const RELATIVE_PATH_CHILD_ENV: &str = "FAV_RELATIVE_PATH_CHILD";
+
+#[test]
+fn real_ffmpeg_mux_and_ffprobe_handle_relative_special_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().expect("locate current integration test binary");
+    let output = Command::new(exe)
+        .current_dir(tmp.path())
+        .env(RELATIVE_PATH_CHILD_ENV, "1")
+        .args([
+            "--exact",
+            "real_ffmpeg_relative_special_paths_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn child test with isolated current_dir");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "relative special-path child test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("test real_ffmpeg_relative_special_paths_child ... ok")
+            && stdout.contains("1 passed"),
+        "expected child test to execute and pass 1 test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[ignore = "invoked by real_ffmpeg_mux_and_ffprobe_handle_relative_special_paths in an isolated TempDir"]
+#[tokio::test]
+async fn real_ffmpeg_relative_special_paths_child() {
+    if std::env::var_os(RELATIVE_PATH_CHILD_ENV).is_none() {
+        return;
+    }
+
+    let seed_dir = PathBuf::from("seed");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    let (video, audio) = common::generate_tiny_av_streams(&seed_dir);
+    let muxer = FfmpegMuxer::new(None);
+    let tag = "fav:aid=42;cid=99";
+
+    // 1. Bare relative leading-dash input & output (`-in.mp4`, `-aud.m4a` -> `-out.mp4`).
+    let rel_dash_in = PathBuf::from("-in.mp4");
+    let rel_dash_aud = PathBuf::from("-aud.m4a");
+    let rel_dash_out = PathBuf::from("-out.mp4");
+    std::fs::copy(&video, &rel_dash_in).unwrap();
+    std::fs::copy(&audio, &rel_dash_aud).unwrap();
+    muxer
+        .mux(MuxRequest {
+            video: Some(rel_dash_in.clone()),
+            audio: Some(rel_dash_aud.clone()),
+            output: rel_dash_out.clone(),
+            metadata_comment: Some(tag.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("mux with bare relative leading-dash paths should succeed");
+    assert!(rel_dash_out.is_file());
+    assert_eq!(
+        muxer
+            .read_comment_tag(&rel_dash_out)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(tag)
+    );
+
+    // 2. Literal `-` filename (without `./`, ffmpeg/ffprobe interpret `-` as stdin).
+    let literal_dash = PathBuf::from("-");
+    let from_dash_out = PathBuf::from("from_dash.mp4");
+    std::fs::copy(&video, &literal_dash).unwrap();
+    muxer
+        .mux(MuxRequest {
+            video: Some(literal_dash.clone()),
+            audio: Some(rel_dash_aud.clone()),
+            output: from_dash_out.clone(),
+            metadata_comment: Some(tag.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("mux with literal `-` video input should succeed");
+    std::fs::copy(&from_dash_out, &literal_dash).unwrap();
+    assert_eq!(
+        muxer
+            .read_comment_tag(&literal_dash)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(tag)
+    );
+
+    // 3. Relative leading-dash parent directory (`-dir/-out.mp4` -> `-dir/.fav-mux-...part`).
+    let rel_dir_out = PathBuf::from("-dir/-out.mp4");
+    muxer
+        .mux(MuxRequest {
+            video: Some(rel_dash_in),
+            audio: Some(rel_dash_aud.clone()),
+            output: rel_dir_out.clone(),
+            metadata_comment: Some(tag.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("mux into relative `-dir/-out.mp4` should succeed");
+    assert!(rel_dir_out.is_file());
+    assert!(list_part_files(Path::new("-dir")).is_empty());
+    assert_eq!(
+        muxer
+            .read_comment_tag(&rel_dir_out)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(tag)
+    );
+
+    // 4. Relative comma-protocol filename (`file,in.mp4` -> `file,dir/file,out.mp4`), which
+    // triggers FFmpeg protocol option parsing on both Unix and Windows without `./` / `.\`.
+    let rel_comma_in = PathBuf::from("file,in.mp4");
+    let rel_comma_out = PathBuf::from("file,dir/file,out.mp4");
+    std::fs::copy(&video, &rel_comma_in).unwrap();
+    muxer
+        .mux(MuxRequest {
+            video: Some(rel_comma_in),
+            audio: Some(rel_dash_aud.clone()),
+            output: rel_comma_out.clone(),
+            metadata_comment: Some(tag.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("mux with relative `file,in.mp4` / `file,dir/file,out.mp4` should succeed");
+    assert!(rel_comma_out.is_file());
+    assert_eq!(
+        muxer
+            .read_comment_tag(&rel_comma_out)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(tag)
+    );
+
+    // 5. Relative colon-protocol paths (`proto:dir/out.mp4`, `file:in.mp4`).
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all("proto:dir").unwrap();
+        let rel_proto_in = PathBuf::from("proto:dir/proto:in.mp4");
+        let rel_proto_out = PathBuf::from("proto:dir/out.mp4");
+        std::fs::copy(&video, &rel_proto_in).unwrap();
+        muxer
+            .mux(MuxRequest {
+                video: Some(rel_proto_in),
+                audio: Some(rel_dash_aud.clone()),
+                output: rel_proto_out.clone(),
+                metadata_comment: Some(tag.to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("mux with relative `proto:dir/...` paths should succeed");
+        assert!(rel_proto_out.is_file());
+        assert_eq!(
+            muxer
+                .read_comment_tag(&rel_proto_out)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(tag)
+        );
+
+        let rel_file_proto_in = PathBuf::from("file:in.mp4");
+        let rel_file_proto_out = PathBuf::from("file:out.mp4");
+        std::fs::copy(&video, &rel_file_proto_in).unwrap();
+        muxer
+            .mux(MuxRequest {
+                video: Some(rel_file_proto_in),
+                audio: Some(rel_dash_aud),
+                output: rel_file_proto_out.clone(),
+                metadata_comment: Some(tag.to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("mux with relative `file:in.mp4` / `file:out.mp4` should succeed");
+        assert!(rel_file_proto_out.is_file());
+        assert_eq!(
+            muxer
+                .read_comment_tag(&rel_file_proto_out)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(tag)
+        );
+    }
 }
