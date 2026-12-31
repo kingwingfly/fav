@@ -8,7 +8,7 @@ use crate::{
     context::AppContext,
     cookies::{extract_csrf, parse_cookie_header, validate_sessdata},
     error::{AppError, AppResult},
-    reconcile::reconcile_completed_medias_scoped,
+    reconcile::{ReconcileOptions, reconcile_completed_medias_scoped_with_options},
     state::AccountState,
     table::{
         OutputFormat, TableOptions, render_ids, render_json, render_jsonl, render_table,
@@ -16,11 +16,12 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DoctorOptions {
     pub format: OutputFormat,
     pub offline: bool,
     pub output_dir: Option<PathBuf>,
+    pub deep: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -64,6 +65,8 @@ pub struct DoctorCheck {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 fn check_unix_permissions(fav_dir: &Path, db_path: &Path) -> DoctorCheck {
@@ -99,6 +102,7 @@ fn check_unix_permissions(fav_dir: &Path, db_path: &Path) -> DoctorCheck {
                 status: CheckStatus::Ok,
                 detail: "owner-only (0700/0600)".into(),
                 hint: None,
+                details: None,
             }
         } else {
             DoctorCheck {
@@ -110,6 +114,7 @@ fn check_unix_permissions(fav_dir: &Path, db_path: &Path) -> DoctorCheck {
                     fav_dir.display(),
                     db_path.display()
                 )),
+                details: None,
             }
         }
     }
@@ -121,6 +126,7 @@ fn check_unix_permissions(fav_dir: &Path, db_path: &Path) -> DoctorCheck {
             status: CheckStatus::Ok,
             detail: "skipped (non-Unix)".into(),
             hint: None,
+            details: None,
         }
     }
 }
@@ -206,6 +212,7 @@ fn check_staging_fs(tmp_dir: &Path) -> Option<DoctorCheck> {
                 hint: Some(
                     "Set `tmp_dir` in `.fav/config.toml` to a persistent on-disk directory.".into(),
                 ),
+                details: None,
             });
         }
         None
@@ -224,6 +231,7 @@ pub async fn doctor(ctx: &AppContext, format: OutputFormat, offline: bool) -> Ap
             format,
             offline,
             output_dir: None,
+            deep: false,
         },
     )
     .await
@@ -297,6 +305,7 @@ async fn collect_doctor_checks(
             status: CheckStatus::Ok,
             detail: format!("{} (integrity ok)", db_path.display()),
             hint: None,
+            details: None,
         }),
         Err(e) => {
             non_auth_failed = true;
@@ -305,6 +314,7 @@ async fn collect_doctor_checks(
                 status: CheckStatus::Fail,
                 detail: format!("{}: {e:#}", db_path.display()),
                 hint: Some("Restore from backup or inspect SQLite file.".into()),
+                details: None,
             });
         }
     }
@@ -319,6 +329,7 @@ async fn collect_doctor_checks(
             status: CheckStatus::Ok,
             detail: version_line,
             hint: None,
+            details: None,
         }),
         Err(e) => {
             non_auth_failed = true;
@@ -329,22 +340,36 @@ async fn collect_doctor_checks(
                 hint: Some(
                     "Install `ffmpeg` on PATH or set `ffmpeg_path` in `.fav/config.toml`.".into(),
                 ),
+                details: None,
             });
         }
     }
 
-    // 4. DB-vs-disk drift (4-layer rename-safe reconciliation scoped to active resources, matching `fav pull --recheck` 1-to-1)
+    // 4. DB-vs-disk drift (rename-safe reconciliation scoped to active resources)
     let output_dir = ctx.effective_output_dir(opts.output_dir.as_deref());
-    match reconcile_completed_medias_scoped(&ctx.db, ctx.muxer.as_ref(), &output_dir).await {
+    let reconcile_opts = ReconcileOptions {
+        deep: opts.deep,
+        sound_only_hint: ctx.effective_sound_only(false),
+        ..Default::default()
+    };
+    match reconcile_completed_medias_scoped_with_options(
+        &ctx.db,
+        ctx.muxer.as_ref(),
+        &output_dir,
+        reconcile_opts,
+    )
+    .await
+    {
         Ok(scoped) => {
             let report = scoped.active;
             let inactive_missing = scoped.inactive.total_missing_items();
             let verified = report.total_verified();
             let relocated = report.relocated.len();
+            let ambiguous = report.total_ambiguous_items();
             let missing = report.total_missing_items();
             let total = report.total_checked();
 
-            if !report.has_drift() {
+            if !report.has_drift() && !report.tag_probe_budget_exceeded {
                 let mut detail = if report.total_checked_legacy > 0 {
                     format!(
                         "{verified} active completed item(s) verified on disk ({} page(s), {} legacy media(s))",
@@ -363,11 +388,43 @@ async fn collect_doctor_checks(
                     status: CheckStatus::Ok,
                     detail,
                     hint: None,
+                    details: None,
                 });
             } else {
                 let mut parts = vec![format!("{verified} verified")];
                 if relocated > 0 {
                     parts.push(format!("{relocated} relocated/renamed"));
+                }
+                if ambiguous > 0 {
+                    let mut sample: Vec<String> = report
+                        .ambiguous_pages
+                        .iter()
+                        .take(3)
+                        .map(|a| {
+                            format!(
+                                "av{} P{} [{}]",
+                                a.media_id,
+                                a.page,
+                                a.candidates.join(" | ")
+                            )
+                        })
+                        .collect();
+                    if sample.len() < 3 {
+                        for (mid, paths) in
+                            report.ambiguous_legacy_ids.iter().take(3 - sample.len())
+                        {
+                            sample.push(format!("av{mid} legacy [{}]", paths.join(" | ")));
+                        }
+                    }
+                    let more = if ambiguous > sample.len() {
+                        format!(" (+{} more)", ambiguous - sample.len())
+                    } else {
+                        String::new()
+                    };
+                    parts.push(format!(
+                        "{ambiguous} ambiguous ({}{more})",
+                        sample.join("; ")
+                    ));
                 }
                 if missing > 0 {
                     if report.missing_legacy_ids.is_empty() {
@@ -385,11 +442,52 @@ async fn collect_doctor_checks(
                         ));
                     }
                 }
+                if report.tag_probe_budget_exceeded {
+                    parts.push(format!(
+                        "tag probe cap reached ({} probes)",
+                        report.tag_probes_performed
+                    ));
+                }
                 let inactive_note = if inactive_missing > 0 {
                     format!("; {inactive_missing} missing in inactive sets/UPs ignored")
                 } else {
                     String::new()
                 };
+
+                let mut hint_parts = Vec::new();
+                if relocated > 0 || missing > 0 {
+                    hint_parts.push(
+                        "Run `fav pull --recheck` to relink renamed active files and re-download missing ones, or `fav media reset --missing` to re-queue them.",
+                    );
+                }
+                if ambiguous > 0 {
+                    hint_parts.push(
+                        "Inspect and deduplicate/rename ambiguous files manually (fav will not auto-relink or re-download them; use `fav doctor --json` for full candidate lists).",
+                    );
+                }
+                if report.tag_probe_budget_exceeded {
+                    hint_parts.push(
+                        "Run `fav doctor --deep` to probe all remaining unclaimed media files.",
+                    );
+                }
+
+                let details = if ambiguous > 0 || report.tag_probe_budget_exceeded {
+                    Some(serde_json::json!({
+                        "ambiguous_pages": report.ambiguous_pages,
+                        "ambiguous_legacy": report.ambiguous_legacy_ids
+                            .iter()
+                            .map(|(media_id, candidates)| serde_json::json!({
+                                "media_id": media_id,
+                                "candidates": candidates,
+                            }))
+                            .collect::<Vec<_>>(),
+                        "tag_probes_performed": report.tag_probes_performed,
+                        "tag_probe_budget_exceeded": report.tag_probe_budget_exceeded,
+                    }))
+                } else {
+                    None
+                };
+
                 checks.push(DoctorCheck {
                     name: "disk_sync".into(),
                     status: CheckStatus::Warn,
@@ -398,10 +496,8 @@ async fn collect_doctor_checks(
                         parts.join(", "),
                         output_dir.display()
                     ),
-                    hint: Some(
-                        "Run `fav pull --recheck` to relink renamed active files and re-download missing ones, or `fav media reset --missing` to re-queue them."
-                            .into(),
-                    ),
+                    hint: (!hint_parts.is_empty()).then(|| hint_parts.join(" ")),
+                    details,
                 });
             }
         }
@@ -412,6 +508,7 @@ async fn collect_doctor_checks(
                 status: CheckStatus::Fail,
                 detail: format!("failed to reconcile completed medias: {e:#}"),
                 hint: None,
+                details: None,
             });
         }
     }
@@ -445,6 +542,7 @@ async fn collect_doctor_checks(
                     "Run `fav pull` to resume partial downloads or delete `{}/*.part`.",
                     tmp_dir.display()
                 )),
+                details: None,
             });
         }
     }
@@ -457,6 +555,7 @@ async fn collect_doctor_checks(
                 status: CheckStatus::Warn,
                 detail: "no accounts configured".into(),
                 hint: Some("Run `fav auth login` or `fav auth usecookies --stdin`.".into()),
+                details: None,
             });
         }
         Ok(accounts) => {
@@ -470,6 +569,7 @@ async fn collect_doctor_checks(
                         status: CheckStatus::Ok,
                         detail: "inactive (skipped auth check)".into(),
                         hint: None,
+                        details: None,
                     });
                     continue;
                 }
@@ -484,6 +584,7 @@ async fn collect_doctor_checks(
                             "Re-authenticate with `fav auth login` or `fav auth usecookies --stdin`."
                                 .into(),
                         ),
+                        details: None,
                     });
                     continue;
                 }
@@ -496,6 +597,7 @@ async fn collect_doctor_checks(
                         status: CheckStatus::Fail,
                         detail: format!("{e}"),
                         hint: Some("Re-authenticate with `fav auth login` or `fav auth usecookies --stdin`.".into()),
+                        details: None,
                     });
                     continue;
                 }
@@ -528,6 +630,7 @@ async fn collect_doctor_checks(
                             "Import full browser cookies with `bili_jct` to enable `like` and remote `logout`."
                                 .into()
                         }),
+                        details: None,
                     });
                 } else {
                     match ctx.client_for_account(&acct.cookies) {
@@ -551,6 +654,7 @@ async fn collect_doctor_checks(
                                             notes.join(", ")
                                         ),
                                         hint: Some(hint),
+                                        details: None,
                                     });
                                 } else {
                                     let status = if has_csrf {
@@ -566,6 +670,7 @@ async fn collect_doctor_checks(
                                             "Import full browser cookies with `bili_jct` to enable `like` and remote `logout`."
                                                 .into()
                                         }),
+                                        details: None,
                                     });
                                 }
                             }
@@ -579,6 +684,7 @@ async fn collect_doctor_checks(
                                         "Run `fav auth check --refresh` or `fav auth login`."
                                             .into(),
                                     ),
+                                    details: None,
                                 });
                             }
                             Err(e) => {
@@ -591,6 +697,7 @@ async fn collect_doctor_checks(
                                         "Check network connectivity or run `fav doctor --offline`."
                                             .into(),
                                     ),
+                                    details: None,
                                 });
                             }
                         },
@@ -601,6 +708,7 @@ async fn collect_doctor_checks(
                                 status: CheckStatus::Fail,
                                 detail: format!("failed to build HTTP client: {e:#}"),
                                 hint: None,
+                                details: None,
                             });
                         }
                     }
@@ -614,6 +722,7 @@ async fn collect_doctor_checks(
                 status: CheckStatus::Fail,
                 detail: format!("failed to query accounts: {e:#}"),
                 hint: None,
+                details: None,
             });
         }
     }
@@ -769,6 +878,7 @@ ramfs /var/ramdisk ramfs rw 0 0
             format: OutputFormat::Json,
             offline: true,
             output_dir: Some(custom_out.clone()),
+            ..Default::default()
         };
 
         // Active missing + inactive missing -> Warn with active hint + inactive note.
@@ -882,6 +992,7 @@ ramfs /var/ramdisk ramfs rw 0 0
                 format: OutputFormat::Json,
                 offline,
                 output_dir: Some(out_dir.clone()),
+                ..Default::default()
             };
             let (checks, non_auth_failed, auth_failed) = collect_doctor_checks(&ctx, &opts).await;
             assert!(
@@ -978,6 +1089,7 @@ ramfs /var/ramdisk ramfs rw 0 0
             format: OutputFormat::Json,
             offline: true,
             output_dir: Some(out_dir.clone()),
+            ..Default::default()
         };
         let (checks, non_auth_failed, auth_failed) =
             collect_doctor_checks(&offline_ctx, &offline_opts).await;
@@ -1022,6 +1134,7 @@ ramfs /var/ramdisk ramfs rw 0 0
             format: OutputFormat::Json,
             offline: false,
             output_dir: Some(out_dir.clone()),
+            ..Default::default()
         };
         let (valid_checks, non_auth_failed, auth_failed) =
             collect_doctor_checks(&online_valid_ctx, &online_opts).await;
@@ -1067,5 +1180,126 @@ ramfs /var/ramdisk ramfs rw 0 0
             .find(|c| c.name == "account:2 (Bob)")
             .unwrap();
         assert_eq!(invalid_check.status, CheckStatus::Fail);
+    }
+
+    #[tokio::test]
+    async fn doctor_surfaces_ambiguous_disk_sync_warn_with_json_details() {
+        use std::sync::Arc;
+
+        use crate::{
+            api::BiliClientConfig,
+            config::{Config, Workspace},
+            db::Db,
+            entity::{account, media, media_set, set, set_account},
+            muxer::test_support::MockMuxer,
+            state::{AccountState, MediaState, MediaType, SetKind, SetState},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(out_dir.join("dup1")).unwrap();
+        std::fs::create_dir_all(out_dir.join("dup2")).unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=s; bili_jct=c".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 100,
+            name: "ActiveSet".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 100,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+        db.upsert_medias([media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "DupVideo".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 170_001,
+            set_id: 100,
+        }])
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "P1".to_owned(),
+            "old/170001-DupVideo.mp4".to_owned(),
+            Some(999),
+            None,
+        )
+        .await
+        .unwrap();
+
+        std::fs::write(
+            out_dir.join("dup1/UP - DupVideo [BV17x411w7KC].mp4"),
+            b"dup",
+        )
+        .unwrap();
+        std::fs::write(
+            out_dir.join("dup2/UP - DupVideo [BV17x411w7KC].mp4"),
+            b"dup",
+        )
+        .unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            BiliClientConfig::default(),
+        );
+
+        let (checks, non_auth_failed, auth_failed) = collect_doctor_checks(
+            &ctx,
+            &DoctorOptions {
+                format: OutputFormat::Json,
+                offline: true,
+                output_dir: Some(out_dir),
+                deep: true,
+            },
+        )
+        .await;
+        assert!(!non_auth_failed && !auth_failed);
+        let disk_sync = checks.iter().find(|c| c.name == "disk_sync").unwrap();
+        assert_eq!(disk_sync.status, CheckStatus::Warn);
+        assert!(disk_sync.detail.contains("1 ambiguous"));
+        let hint = disk_sync.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("ambiguous"));
+        assert!(
+            !hint.contains("fav pull --recheck"),
+            "ambiguity-only drift should not suggest fav pull --recheck: {hint}"
+        );
+        let details = disk_sync.details.as_ref().expect("expected JSON details");
+        assert_eq!(details["ambiguous_pages"].as_array().unwrap().len(), 1);
     }
 }

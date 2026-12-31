@@ -24,6 +24,7 @@ use crate::{
     id_parse::{parse_media_target, parse_page_spec, parse_short_link},
     muxer::{FfmpegMuxer, Muxer},
     naming::{FilenameContext, FilenameStyle, build_media_path},
+    reconcile::{DownloadSkipQuery, MediaClass, ShallowDirIndex, find_existing_download},
     response::{Page, select_best_audio},
     state::{AudioFormat, VideoClarity, VideoCodec},
     table::write_stdout_line,
@@ -279,6 +280,7 @@ pub async fn download_with_env(
     let _tmp_cleanup = EmptyDirGuard::new(tmp_dir.clone(), owns_tmp_dir);
 
     let multi_progress = build_multi_progress(&runtime);
+    let shallow_index = Arc::new(ShallowDirIndex::default());
     let global_cancel = CancellationToken::new();
 
     let mut remaining: Vec<ResolvedTarget> = targets;
@@ -343,6 +345,7 @@ pub async fn download_with_env(
                 let tmp_dir = tmp_dir_arc.clone();
                 let params = stream_params.clone();
                 let explicit_pages = explicit_pages_arc.clone();
+                let shallow_index = shallow_index.clone();
                 let mp = mp_arc.clone();
                 async move {
                     if token.is_cancelled() {
@@ -359,6 +362,7 @@ pub async fn download_with_env(
                         all_pages,
                         force,
                         is_authenticated,
+                        &shallow_index,
                         mp.as_ref(),
                         token,
                     )
@@ -455,6 +459,7 @@ async fn download_single_target(
     all_pages: bool,
     force: bool,
     is_authenticated: bool,
+    shallow_index: &ShallowDirIndex,
     multi_progress: Option<&MultiProgress>,
     cancel: CancellationToken,
 ) -> TargetOutcome {
@@ -521,31 +526,64 @@ async fn download_single_target(
             return TargetOutcome::Cancelled;
         }
 
-        // Fast pre-check before playurl when output extension is statically known.
+        // Fast pre-check before playurl when output extension is statically known:
+        // O(1) stat on current + legacy paths, then non-recursive depth-1 identity check.
         if !force && let Some(static_ext) = static_output_extension(params) {
-            let rendered = build_media_path(
-                params.filename_style,
-                &FilenameContext {
+            let fn_ctx = FilenameContext {
+                aid: target.aid,
+                bv_id,
+                up_name,
+                up_id,
+                title: media_title,
+                cid: Some(cid),
+                page,
+                total_pages,
+                part: &part,
+                ext: static_ext,
+            };
+            let rendered_new = build_media_path(params.filename_style, &fn_ctx);
+            let rendered_legacy = if params.filename_style == FilenameStyle::Legacy {
+                rendered_new.clone()
+            } else {
+                build_media_path(FilenameStyle::Legacy, &fn_ctx)
+            };
+            let expected_new_path = output_dir.join(&rendered_new.rel_path);
+            let expected_legacy_path = output_dir.join(&rendered_legacy.rel_path);
+            let expected_media_class = if params.sound_only {
+                MediaClass::Audio
+            } else {
+                MediaClass::Video
+            };
+            let required_exact_ext = if params.sound_only {
+                params.audio_format.extension()
+            } else {
+                None
+            };
+            if let Some(matched) = find_existing_download(
+                shallow_index,
+                muxer,
+                &DownloadSkipQuery {
                     aid: target.aid,
                     bv_id,
                     up_name,
-                    up_id,
                     title: media_title,
-                    cid: Some(cid),
-                    page,
+                    cid,
+                    page: page as i32,
                     total_pages,
                     part: &part,
-                    ext: static_ext,
+                    output_dir,
+                    expected_new_path: &expected_new_path,
+                    expected_legacy_path: &expected_legacy_path,
+                    expected_media_class,
+                    required_exact_ext,
                 },
-            );
-            let candidate = output_dir.join(&rendered.rel_path);
-            if tokio::fs::metadata(&candidate)
-                .await
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
+            )
+            .await
             {
                 info!(
-                    "Skipping existing file '{}' (pass --force to overwrite).",
-                    candidate.display()
+                    "Skipping existing file '{}' ({:?}; pass --force to overwrite).",
+                    matched.path.display(),
+                    matched.reason
                 );
                 continue;
             }
@@ -578,29 +616,51 @@ async fn download_single_target(
                 .and_then(select_best_audio)
                 .map(|a| a.preferred_audio_extension())
                 .unwrap_or("m4a");
-            let rendered = build_media_path(
-                params.filename_style,
-                &FilenameContext {
+            let fn_ctx = FilenameContext {
+                aid: target.aid,
+                bv_id,
+                up_name,
+                up_id,
+                title: media_title,
+                cid: Some(cid),
+                page,
+                total_pages,
+                part: &part,
+                ext: resolved_ext,
+            };
+            let rendered_new = build_media_path(params.filename_style, &fn_ctx);
+            let rendered_legacy = if params.filename_style == FilenameStyle::Legacy {
+                rendered_new.clone()
+            } else {
+                build_media_path(FilenameStyle::Legacy, &fn_ctx)
+            };
+            let expected_new_path = output_dir.join(&rendered_new.rel_path);
+            let expected_legacy_path = output_dir.join(&rendered_legacy.rel_path);
+            if let Some(matched) = find_existing_download(
+                shallow_index,
+                muxer,
+                &DownloadSkipQuery {
                     aid: target.aid,
                     bv_id,
                     up_name,
-                    up_id,
                     title: media_title,
-                    cid: Some(cid),
-                    page,
+                    cid,
+                    page: page as i32,
                     total_pages,
                     part: &part,
-                    ext: resolved_ext,
+                    output_dir,
+                    expected_new_path: &expected_new_path,
+                    expected_legacy_path: &expected_legacy_path,
+                    expected_media_class: MediaClass::Audio,
+                    required_exact_ext: Some(resolved_ext),
                 },
-            );
-            let candidate = output_dir.join(&rendered.rel_path);
-            if tokio::fs::metadata(&candidate)
-                .await
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
+            )
+            .await
             {
                 info!(
-                    "Skipping existing file '{}' (pass --force to overwrite).",
-                    candidate.display()
+                    "Skipping existing file '{}' ({:?}; pass --force to overwrite).",
+                    matched.path.display(),
+                    matched.reason
                 );
                 continue;
             }
@@ -1594,6 +1654,8 @@ mod tests {
             raw: format!("av{aid}"),
         };
 
+        let shallow_idx = ShallowDirIndex::default();
+
         // Non-cancelled media_info error -> Failed
         let outcome = download_single_target(
             &client,
@@ -1606,6 +1668,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             CancellationToken::new(),
         )
@@ -1626,6 +1689,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             cancelled.clone(),
         )
@@ -1644,6 +1708,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             cancelled,
         )
@@ -1669,6 +1734,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             playurl_cancel,
         )
@@ -1695,6 +1761,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             playurl_auth_cancel,
         )

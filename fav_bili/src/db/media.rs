@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use super::{CHUNK_SIZE, Db, now_unix, set::PRUNE_SETS_SQL, up::PRUNE_UPS_SQL};
 use crate::{
-    entity::{account, media, media_set, media_up, set, set_account, up, up_account},
-    state::{AccountState, MediaState, SetState, UpState},
+    entity::{account, media, media_page, media_set, media_up, set, set_account, up, up_account},
+    state::{AccountState, MediaPageState, MediaState, SetState, UpState},
 };
 
 const MAX_ERROR_LEN: usize = 512;
@@ -637,6 +637,51 @@ impl Db {
     pub async fn completed_medias(&self, active_only: bool) -> Result<Vec<media::Model>> {
         let mut query = media::Entity::find()
             .filter(media::Column::State.eq(MediaState::Completed))
+            .order_by_asc(media::Column::Id);
+        if active_only {
+            query = query.filter(active_media_condition());
+        }
+        query.all(&self.conn).await.map_err(Into::into)
+    }
+
+    /// Return medias eligible for disk reconciliation: all `Completed` medias, plus when
+    /// `include_partial` is `true`, `Pending` and `Failed` medias that already have at least one
+    /// `Completed` `media_page` row. Never includes `Skipped`, `Expired`, or `PermissionDenied`.
+    pub async fn reconcilable_medias(
+        &self,
+        active_only: bool,
+        include_partial: bool,
+    ) -> Result<Vec<media::Model>> {
+        if !include_partial {
+            return self.completed_medias(active_only).await;
+        }
+
+        let has_completed_page = Query::select()
+            .expr(Expr::val(1))
+            .from(media_page::Entity)
+            .and_where(
+                Expr::col((media_page::Entity, media_page::Column::MediaId))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .and_where(
+                Expr::col((media_page::Entity, media_page::Column::State))
+                    .eq(MediaPageState::Completed.as_str()),
+            )
+            .to_owned();
+
+        let state_cond = Condition::any()
+            .add(media::Column::State.eq(MediaState::Completed.as_str()))
+            .add(
+                Condition::all()
+                    .add(
+                        media::Column::State
+                            .is_in([MediaState::Pending.as_str(), MediaState::Failed.as_str()]),
+                    )
+                    .add(Expr::exists(has_completed_page)),
+            );
+
+        let mut query = media::Entity::find()
+            .filter(state_cond)
             .order_by_asc(media::Column::Id);
         if active_only {
             query = query.filter(active_media_condition());

@@ -23,7 +23,10 @@ use crate::{
     error::{AppError, AppResult},
     id_parse::parse_media_ident,
     naming::{FilenameContext, FilenameStyle, build_media_path},
-    reconcile::{ReconcileReport, apply_reconciliation, reconcile_completed_medias},
+    reconcile::{
+        ReconcileOptions, ReconcileReport, apply_reconciliation,
+        reconcile_completed_medias_with_options,
+    },
     response::Page,
     state::{
         AccountState, AudioFormat, MediaPageState, MediaState, MediaType, SetState, UpState,
@@ -50,6 +53,7 @@ pub struct PullOptions {
     pub clarity: Option<VideoClarity>,
     pub codec: Option<VideoCodec>,
     pub recheck: bool,
+    pub deep: bool,
     pub filename_style: Option<FilenameStyle>,
 }
 
@@ -92,15 +96,23 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         None
     };
 
+    let recheck_options = ReconcileOptions {
+        include_partial_media_pages: true,
+        deep: opts.deep,
+        sound_only_hint: sound_only,
+        ..Default::default()
+    };
+
     if opts.dry_run {
         let recheck_report = if should_recheck {
             Some(
-                reconcile_completed_medias(
+                reconcile_completed_medias_with_options(
                     &ctx.db,
                     ctx.muxer.as_ref(),
                     &output_dir,
                     true,
                     recheck_scope.as_ref(),
+                    recheck_options,
                 )
                 .await?,
             )
@@ -149,12 +161,13 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         .with_context(|| format!("Failed to create temp directory '{}'", tmp_dir.display()))?;
 
     if should_recheck {
-        let report = reconcile_completed_medias(
+        let report = reconcile_completed_medias_with_options(
             &ctx.db,
             ctx.muxer.as_ref(),
             &output_dir,
             true,
             recheck_scope.as_ref(),
+            recheck_options,
         )
         .await?;
         let applied = apply_reconciliation(&ctx.db, &report).await?;
@@ -164,12 +177,44 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                 applied.relinked_pages
             );
         }
+        for amb in &report.ambiguous_pages {
+            warn!(
+                "Recheck skipped ambiguous media<{}> P{} ({:?}; candidates: {}); resolve duplicates/renames manually.",
+                amb.media_id,
+                amb.page,
+                amb.reason,
+                amb.candidates.join(", ")
+            );
+        }
+        for (media_id, paths) in &report.ambiguous_legacy_ids {
+            warn!(
+                "Recheck skipped ambiguous legacy media<{media_id}> (candidates: {}); resolve duplicates/renames manually.",
+                paths.join(", ")
+            );
+        }
+        if report.tag_probe_budget_exceeded {
+            warn!(
+                "Recheck hit container-tag probe cap ({} probes) on a large mixed directory; pass --deep (or run `fav doctor --deep`) to scan all remaining unclaimed files.",
+                report.tag_probes_performed
+            );
+        }
         if applied.reset_medias > 0 {
             info!(
                 "Recheck queued {} media(s) ({} missing page(s), {} missing legacy media(s)) for re-download.",
                 applied.reset_medias,
                 report.missing_pages.len(),
                 report.missing_legacy_ids.len(),
+            );
+        } else if applied.reset_pages > 0 {
+            info!(
+                "Recheck reset {} missing page(s) across partially downloaded media(s) for re-download.",
+                applied.reset_pages,
+            );
+        } else if report.total_ambiguous_items() > 0 {
+            warn!(
+                "Recheck verified {} active completed item(s); {} ambiguous item(s) require manual resolution (0 missing).",
+                report.total_verified(),
+                report.total_ambiguous_items()
             );
         } else {
             info!(
@@ -500,7 +545,7 @@ async fn should_run_recheck(
     opts: &PullOptions,
     target_aids: &[i64],
 ) -> Result<bool> {
-    if ctx.effective_recheck(opts.recheck) {
+    if ctx.effective_recheck(opts.recheck || opts.deep) {
         return Ok(true);
     }
     if target_aids.is_empty() {
@@ -531,13 +576,18 @@ async fn compute_recheck_scope(
         set_ids: opts.set_ids.clone(),
         up_ids: opts.up_ids.clone(),
         force: true,
+        retry_failed: true,
         limit: None,
         ..Default::default()
     };
     let rows = query_pull_candidates(ctx, &scope_opts, target_aids, None, None).await?;
     let ids: HashSet<i64> = rows
         .into_iter()
-        .filter(|m| m.state == MediaState::Completed.as_str())
+        .filter(|m| {
+            m.state == MediaState::Completed.as_str()
+                || m.state == MediaState::Pending.as_str()
+                || m.state == MediaState::Failed.as_str()
+        })
         .map(|m| m.id)
         .collect();
     Ok(Some(ids))
@@ -968,13 +1018,27 @@ async fn run_pull_dry_run(
     let mut existing_ids: BTreeSet<i64> = candidates.iter().map(|m| m.id).collect();
 
     if let Some(rep) = recheck_report {
+        let amb_note = if rep.total_ambiguous_items() > 0 {
+            format!(
+                ", {} ambiguous item(s) (would skip)",
+                rep.total_ambiguous_items()
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[dry-run] Recheck: {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s) across {} media(s) (would reset & re-download)",
+            "[dry-run] Recheck: {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s) across {} media(s) (would reset & re-download){amb_note}",
             rep.relocated.len(),
             rep.missing_pages.len(),
             rep.missing_legacy_ids.len(),
             rep.affected_missing_media_ids().len(),
         );
+        if rep.tag_probe_budget_exceeded {
+            eprintln!(
+                "[dry-run] Note: container-tag probe cap reached ({} probes); pass --deep to inspect all remaining unclaimed files.",
+                rep.tag_probes_performed
+            );
+        }
         for missing_id in rep.affected_missing_media_ids() {
             if existing_ids.insert(missing_id)
                 && let Ok(row) = ctx.db.get_media(missing_id).await

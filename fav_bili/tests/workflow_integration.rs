@@ -2499,6 +2499,7 @@ async fn rename_safe_four_layer_recovery_surgical_multipage_and_legacy_v1() {
             format: OutputFormat::Json,
             offline: true,
             output_dir: Some(out_dir.clone()),
+            ..Default::default()
         },
     )
     .await

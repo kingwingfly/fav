@@ -414,6 +414,10 @@ fn pull_flags(include_shared_scope: bool) -> Vec<Arg> {
             .long("recheck")
             .help("Recheck disk for missing/renamed Completed files and re-download missing ones")
             .action(ArgAction::SetTrue),
+        Arg::new("deep")
+            .long("deep")
+            .help("Disable Layer 4 container-tag probe cap during --recheck (implies --recheck)")
+            .action(ArgAction::SetTrue),
         Arg::new("style")
             .long("style")
             .visible_alias("filename-style")
@@ -942,6 +946,10 @@ pub fn build_command() -> Command {
                             .value_name("DIR")
                             .help("Output directory to inspect for disk sync checks")
                             .value_parser(value_parser!(PathBuf)),
+                        Arg::new("deep")
+                            .long("deep")
+                            .help("Disable Layer 4 container-tag probe cap during disk_sync reconciliation")
+                            .action(ArgAction::SetTrue),
                     ]);
                     args
                 }),
@@ -1182,6 +1190,7 @@ fn parse_pull_options(matches: &ArgMatches, include_targets: bool) -> AppResult<
         clarity: matches.get_one::<VideoClarity>("clarity").copied(),
         codec: matches.get_one::<VideoCodec>("codec").copied(),
         recheck: matches.get_flag("recheck"),
+        deep: matches.get_flag("deep"),
         filename_style: matches.get_one::<FilenameStyle>("style").copied(),
         dry_run: matches.get_flag("dry-run"),
         ignore_errors: matches.get_flag("ignore-errors"),
@@ -2346,6 +2355,7 @@ async fn dispatch(cmd: &mut Command, matches: ArgMatches) -> AppResult<()> {
                     format: resolve_format(sub),
                     offline: sub.get_flag("offline"),
                     output_dir: sub.get_one::<PathBuf>("output").cloned(),
+                    deep: sub.get_flag("deep"),
                 },
             )
             .await
@@ -3160,5 +3170,28 @@ mod tests {
                 "missing --filename-style in {shell:?} completion"
             );
         }
+    }
+
+    #[test]
+    fn deep_flag_parses_on_doctor_pull_and_sync() {
+        let doc_m = build_command()
+            .try_get_matches_from(["fav", "doctor", "--offline", "--deep"])
+            .unwrap();
+        assert!(doc_m.subcommand_matches("doctor").unwrap().get_flag("deep"));
+
+        let pull_m = build_command()
+            .try_get_matches_from(["fav", "pull", "--recheck", "--deep"])
+            .unwrap();
+        let pull_opts =
+            parse_pull_options(pull_m.subcommand_matches("pull").unwrap(), true).unwrap();
+        assert!(pull_opts.recheck);
+        assert!(pull_opts.deep);
+
+        let sync_m = build_command()
+            .try_get_matches_from(["fav", "sync", "--deep"])
+            .unwrap();
+        let sync_opts =
+            parse_pull_options(sync_m.subcommand_matches("sync").unwrap(), false).unwrap();
+        assert!(sync_opts.deep);
     }
 }

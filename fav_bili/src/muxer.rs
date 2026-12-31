@@ -328,9 +328,187 @@ impl FfmpegMuxer {
     }
 
     async fn run_read_comment_tag(&self, path: &Path) -> Result<Option<String>> {
+        let mut fast_fallback: Option<String> = None;
+        if is_mp4_or_m4a(path) {
+            let owned = path.to_path_buf();
+            if let Ok(Some(tag)) =
+                tokio::task::spawn_blocking(move || read_mp4_comment_tag_fast(&owned)).await
+            {
+                if crate::downloader::parse_comment_tag(&tag).is_some() {
+                    return Ok(Some(tag));
+                }
+                fast_fallback = Some(tag);
+            }
+        }
         let ffprobe = self.ffprobe_path();
-        run_read_comment_tag_with_bin(&ffprobe, path, self.probe_timeout).await
+        match run_read_comment_tag_with_bin(&ffprobe, path, self.probe_timeout).await? {
+            Some(tag) => Ok(Some(tag)),
+            None => Ok(fast_fallback),
+        }
     }
+}
+
+const MAX_MP4_BOX_DEPTH: usize = 8;
+const MAX_MP4_COMMENT_BYTES: usize = 4 * 1024;
+const MAX_MP4_BOXES_VISITED: usize = 512;
+
+fn is_mp4_or_m4a(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4a"))
+}
+
+fn select_comment_line(text: &str) -> Option<String> {
+    let mut first_non_empty: Option<&str> = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if crate::downloader::parse_comment_tag(line).is_some() {
+            return Some(line.to_string());
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(line);
+        }
+    }
+    first_non_empty.map(str::to_string)
+}
+
+/// Pure-Rust bounded ISO-BMFF box reader extracting `moov -> udta -> meta(4B flags) -> ilst -> ©cmt -> data(8B hdr)`
+/// from `.mp4`/`.m4a` files in ~0.1ms without spawning `ffprobe`.
+/// Returns `None` on missing tag, oversized comment (> 4 KiB), or corrupt/truncated boxes so callers
+/// can safely fall back to `ffprobe`.
+fn read_mp4_comment_tag_fast(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    fn read_box_header(
+        file: &mut std::fs::File,
+        pos: u64,
+        limit: u64,
+    ) -> Option<(u64, u64, [u8; 4])> {
+        let remaining = limit.checked_sub(pos)?;
+        if remaining < 8 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        match size32 {
+            0 => Some((8, limit, kind)),
+            1 => {
+                if remaining < 16 {
+                    return None;
+                }
+                let mut ext = [0u8; 8];
+                file.read_exact(&mut ext).ok()?;
+                let size64 = u64::from_be_bytes(ext);
+                if size64 < 16 {
+                    return None;
+                }
+                let box_end = pos.checked_add(size64)?;
+                if box_end > limit {
+                    return None;
+                }
+                Some((16, box_end, kind))
+            }
+            2..=7 => None,
+            n => {
+                let box_end = pos.checked_add(u64::from(n))?;
+                if box_end > limit {
+                    return None;
+                }
+                Some((8, box_end, kind))
+            }
+        }
+    }
+
+    const TARGET_PATH: [([u8; 4], u64); 5] = [
+        (*b"moov", 0),
+        (*b"udta", 0),
+        (*b"meta", 4), // ISO-BMFF FullBox: 4-byte version + flags
+        (*b"ilst", 0),
+        ([0xA9, b'c', b'm', b't'], 0),
+    ];
+
+    fn scan_container(
+        file: &mut std::fs::File,
+        start: u64,
+        end: u64,
+        step: usize,
+        depth: usize,
+        visited: &mut usize,
+        fallback: &mut Option<String>,
+    ) -> Option<String> {
+        if depth >= MAX_MP4_BOX_DEPTH {
+            return None;
+        }
+        let mut pos = start;
+        while pos < end {
+            if *visited >= MAX_MP4_BOXES_VISITED {
+                return None;
+            }
+            *visited += 1;
+            let Some((hdr_len, box_end, kind)) = read_box_header(file, pos, end) else {
+                break;
+            };
+            if box_end <= pos {
+                break;
+            }
+            let body_start = pos.checked_add(hdr_len)?;
+
+            if step < TARGET_PATH.len() {
+                let (want_kind, skip_bytes) = TARGET_PATH[step];
+                if kind == want_kind
+                    && let Some(child_start) = body_start.checked_add(skip_bytes)
+                    && child_start <= box_end
+                    && let Some(found) = scan_container(
+                        file,
+                        child_start,
+                        box_end,
+                        step + 1,
+                        depth + 1,
+                        visited,
+                        fallback,
+                    )
+                {
+                    return Some(found);
+                }
+            } else if kind == *b"data" {
+                // MP4 ilst `data` atom has an 8-byte header (4-byte type indicator + 4-byte locale).
+                if let Some(text_start) = body_start.checked_add(8)
+                    && text_start < box_end
+                {
+                    let text_len = box_end - text_start;
+                    if text_len <= MAX_MP4_COMMENT_BYTES as u64
+                        && file.seek(SeekFrom::Start(text_start)).is_ok()
+                    {
+                        let mut buf = vec![0u8; text_len as usize];
+                        if file.read_exact(&mut buf).is_ok()
+                            && let Ok(text) = std::str::from_utf8(&buf)
+                            && let Some(selected) = select_comment_line(text)
+                        {
+                            if crate::downloader::parse_comment_tag(&selected).is_some() {
+                                return Some(selected);
+                            }
+                            if fallback.is_none() {
+                                *fallback = Some(selected);
+                            }
+                        }
+                    }
+                }
+            }
+            pos = box_end;
+        }
+        None
+    }
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 8 {
+        return None;
+    }
+    let mut visited = 0usize;
+    let mut fallback = None;
+    scan_container(&mut file, 0, file_len, 0, 0, &mut visited, &mut fallback).or(fallback)
 }
 
 async fn run_read_comment_tag_with_bin(
@@ -393,16 +571,7 @@ async fn run_read_comment_tag_with_bin(
     }
 
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-    let mut first_non_empty: Option<&str> = None;
-    for line in stdout_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.contains("fav:") {
-            return Ok(Some(line.to_string()));
-        }
-        if first_non_empty.is_none() {
-            first_non_empty = Some(line);
-        }
-    }
-    Ok(first_non_empty.map(str::to_string))
+    Ok(select_comment_line(&stdout_text))
 }
 
 impl Muxer for FfmpegMuxer {
@@ -1027,6 +1196,11 @@ mod tests {
             "no leftover .part files after success"
         );
 
+        assert_eq!(
+            read_mp4_comment_tag_fast(&out).as_deref(),
+            Some(comment),
+            "fast MP4 box reader should extract comment directly from real ffmpeg .mp4"
+        );
         let read_back = muxer.read_comment_tag(&out).await.unwrap();
         assert_eq!(read_back.as_deref(), Some(comment));
     }
@@ -1102,6 +1276,13 @@ mod tests {
                 stream_types.iter().any(|s| s == "audio"),
                 "{file_name} must have an audio stream, got: {stream_types:?}"
             );
+            if file_name.ends_with(".m4a") {
+                assert_eq!(
+                    read_mp4_comment_tag_fast(&out).as_deref(),
+                    Some(*tag),
+                    "fast MP4 box reader should extract comment directly from real ffmpeg {file_name}"
+                );
+            }
             let read_back = muxer.read_comment_tag(&out).await.unwrap();
             assert_eq!(
                 read_back.as_deref(),
@@ -1485,5 +1666,106 @@ mod tests {
         assert!(!contains_pair(&mkv_args, "-tag:v", "hvc1"));
         assert!(!contains_pair(&mkv_args, "-movflags", "+faststart"));
         assert!(contains_pair(&mkv_args, "-f", "matroska"));
+    }
+
+    fn make_mp4_box(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_mp4_box_64(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (16 + payload.len()) as u64;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_moov_with_comment(comment: &str) -> Vec<u8> {
+        let mut data_payload = Vec::new();
+        data_payload.extend_from_slice(&1u32.to_be_bytes()); // UTF-8 type
+        data_payload.extend_from_slice(&0u32.to_be_bytes()); // locale
+        data_payload.extend_from_slice(comment.as_bytes());
+        let data_box = make_mp4_box(*b"data", &data_payload);
+        let cmt_box = make_mp4_box([0xA9, b'c', b'm', b't'], &data_box);
+        let ilst_box = make_mp4_box(*b"ilst", &cmt_box);
+        let mut meta_payload = vec![0u8; 4]; // version + flags
+        meta_payload.extend_from_slice(&ilst_box);
+        let meta_box = make_mp4_box(*b"meta", &meta_payload);
+        let udta_box = make_mp4_box(*b"udta", &meta_box);
+        make_mp4_box(*b"moov", &udta_box)
+    }
+
+    #[test]
+    fn select_comment_line_ignores_casual_fav_prefix_and_picks_real_tag() {
+        assert_eq!(
+            select_comment_line("my fav: clip\nfav:aid=30;cid=3001").as_deref(),
+            Some("fav:aid=30;cid=3001")
+        );
+        assert_eq!(
+            select_comment_line("just a user comment\nsecond line").as_deref(),
+            Some("just a user comment")
+        );
+        assert_eq!(select_comment_line("  \n  "), None);
+    }
+
+    #[test]
+    fn read_mp4_comment_tag_fast_handles_faststart_non_faststart_64bit_and_corrupt() {
+        let dir = TempDir::new().unwrap();
+        let ftyp = make_mp4_box(*b"ftyp", b"isom\x00\x00\x02\x00isom");
+        let moov = build_moov_with_comment("my fav: clip\nfav:aid=30;cid=3001");
+        let mdat = make_mp4_box(*b"mdat", &[0xAB; 64]);
+
+        // 1. Faststart MP4 (moov before mdat)
+        let faststart_path = dir.path().join("faststart.mp4");
+        let mut fast_bytes = Vec::new();
+        fast_bytes.extend_from_slice(&ftyp);
+        fast_bytes.extend_from_slice(&moov);
+        fast_bytes.extend_from_slice(&mdat);
+        std::fs::write(&faststart_path, &fast_bytes).unwrap();
+        assert_eq!(
+            read_mp4_comment_tag_fast(&faststart_path).as_deref(),
+            Some("fav:aid=30;cid=3001")
+        );
+
+        // 2. Non-faststart MP4 (moov after 64-bit extended mdat, and moov with size=0 to EOF)
+        let non_fast_path = dir.path().join("non_faststart.m4a");
+        let mdat64 = make_mp4_box_64(*b"mdat", &[0xCD; 128]);
+        let mut moov_eof = moov.clone();
+        moov_eof[0..4].copy_from_slice(&0u32.to_be_bytes()); // size == 0 -> extends to EOF
+        let mut non_fast_bytes = Vec::new();
+        non_fast_bytes.extend_from_slice(&ftyp);
+        non_fast_bytes.extend_from_slice(&mdat64);
+        non_fast_bytes.extend_from_slice(&moov_eof);
+        std::fs::write(&non_fast_path, &non_fast_bytes).unwrap();
+        assert_eq!(
+            read_mp4_comment_tag_fast(&non_fast_path).as_deref(),
+            Some("fav:aid=30;cid=3001")
+        );
+
+        // 3. Corrupt 64-bit box (size < 16), truncated box, and invalid small box safely return None
+        for (name, bytes) in [
+            ("empty.mp4", vec![]),
+            ("tiny.mp4", vec![0, 0, 0, 4, b'm', b'o', b'o', b'v']),
+            (
+                "bad64.mp4",
+                vec![0, 0, 0, 1, b'm', b'd', b'a', b't', 0, 0, 0, 0, 0, 0, 0, 12],
+            ),
+            ("truncated.mp4", fast_bytes[..ftyp.len() + 12].to_vec()),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(
+                read_mp4_comment_tag_fast(&p),
+                None,
+                "corrupt MP4 '{name}' must return None safely"
+            );
+        }
     }
 }
