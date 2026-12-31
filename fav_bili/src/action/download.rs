@@ -322,6 +322,7 @@ pub async fn download_with_env(
             try_look: *try_look,
             ephemeral_staging: true,
             filename_style,
+            no_overwrite: !opts.force,
         });
         let session_cancel = global_cancel.child_token();
         let output_dir_arc = Arc::new(output_dir.clone());

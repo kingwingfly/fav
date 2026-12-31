@@ -287,6 +287,8 @@ struct BackfillPageSeed {
 struct BackfillMediaPlan {
     pages: Vec<BackfillPageSeed>,
     has_unmatched_pages: bool,
+    refreshed_title: Option<String>,
+    refreshed_bvid: Option<String>,
 }
 
 /// Internal DB persistence target for a single rename unit.
@@ -1207,6 +1209,10 @@ struct FileIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
@@ -1219,6 +1225,8 @@ impl FileIdentity {
             Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
                 len: meta.len(),
                 modified: meta.modified().ok(),
             }
@@ -1232,14 +1240,37 @@ impl FileIdentity {
         }
     }
 
+    /// Strict source-unchanged check (P2-5): detects replacements AND in-place edits
+    /// (length, mtime, and Unix ctime changes).
     fn matches_same_source(&self, expected: &Self) -> bool {
         #[cfg(unix)]
         {
-            self.dev == expected.dev && self.ino == expected.ino
+            self.dev == expected.dev
+                && self.ino == expected.ino
+                && self.len == expected.len
+                && self.modified == expected.modified
+                && self.ctime == expected.ctime
+                && self.ctime_nsec == expected.ctime_nsec
         }
         #[cfg(not(unix))]
         {
             self.len == expected.len && self.modified == expected.modified
+        }
+    }
+
+    /// Hard-link identity check (P2-4): `std::fs::hard_link` increments `st_nlink` and updates
+    /// Unix `ctime`, so compare `(dev, ino, len, modified)` against the pre-link snapshot.
+    fn matches_same_hardlink(&self, pre_link: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == pre_link.dev
+                && self.ino == pre_link.ino
+                && self.len == pre_link.len
+                && self.modified == pre_link.modified
+        }
+        #[cfg(not(unix))]
+        {
+            self.len == pre_link.len && self.modified == pre_link.modified
         }
     }
 }
@@ -1381,11 +1412,20 @@ fn publish_file_no_replace(tmp_src: &Path, dst: &Path) -> Result<(), MoveError> 
                 std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            if std::fs::symlink_metadata(dst).is_ok() {
-                return Err(MoveError::AlreadyExists(anyhow!(
-                    "Refusing to overwrite existing path '{}' after cross-device copy",
-                    dst.display()
-                )));
+            match std::fs::symlink_metadata(dst) {
+                Err(me) if me.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(MoveError::AlreadyExists(anyhow!(
+                        "Refusing to overwrite existing path '{}' after cross-device copy",
+                        dst.display()
+                    )));
+                }
+                Err(me) => {
+                    return Err(MoveError::Other(anyhow!(
+                        "Failed inspecting destination '{}' before cross-device publish: {me}",
+                        dst.display()
+                    )));
+                }
             }
             std::fs::rename(tmp_src, dst).map_err(|re| {
                 MoveError::Other(anyhow!(
@@ -1480,18 +1520,21 @@ fn copy_file_cross_device_safe(
         .len();
     drop(writer);
 
-    let post_src_len = reader
-        .metadata()
-        .map_err(|e| {
-            MoveError::Other(anyhow!(
-                "Failed re-checking source '{}': {e}",
-                src.display()
-            ))
-        })?
-        .len();
-    if copied != expected_len || written_len != expected_len || post_src_len != expected_len {
+    let post_src_meta = reader.metadata().map_err(|e| {
+        MoveError::Other(anyhow!(
+            "Failed re-checking source '{}': {e}",
+            src.display()
+        ))
+    })?;
+    let post_src_id = FileIdentity::from_metadata(&post_src_meta);
+    let post_src_len = post_src_meta.len();
+    if copied != expected_len
+        || written_len != expected_len
+        || post_src_len != expected_len
+        || !post_src_id.matches_same_source(&expected_identity)
+    {
         return Err(MoveError::Other(anyhow!(
-            "Cross-device copy size mismatch for '{}' (expected {expected_len}, copied {copied}, written {written_len}, current source {post_src_len})",
+            "Source '{}' changed during cross-device copy (expected {expected_len}, copied {copied}, written {written_len}, current source {post_src_len})",
             src.display()
         )));
     }
@@ -1591,13 +1634,22 @@ fn move_file_safe(src: &Path, dst: &Path) -> Result<MoveOutcome, MoveError> {
                 Ok(MoveOutcome::Renamed)
             }
             Err(remove_err) => {
-                // Only roll back `dst` if `src` still exists with the same identity so we never
-                // delete the only surviving link!
-                let src_still_intact = std::fs::symlink_metadata(src).ok().is_some_and(|m| {
-                    !m.file_type().is_symlink()
-                        && FileIdentity::from_metadata(&m).matches_same_source(&src_id)
-                });
-                if src_still_intact {
+                // Only roll back `dst` if BOTH `src` AND `dst` still refer to the exact same
+                // hard-linked file we created (P2-4) so we never delete the only surviving link
+                // or a concurrently replaced `dst`!
+                let cur_src = std::fs::symlink_metadata(src)
+                    .ok()
+                    .filter(|m| !m.file_type().is_symlink())
+                    .map(|m| FileIdentity::from_metadata(&m));
+                let cur_dst = std::fs::symlink_metadata(dst)
+                    .ok()
+                    .filter(|m| !m.file_type().is_symlink())
+                    .map(|m| FileIdentity::from_metadata(&m));
+                if let (Some(src_now), Some(dst_now)) = (cur_src, cur_dst)
+                    && src_now.matches_same_hardlink(&src_id)
+                    && dst_now.matches_same_hardlink(&src_id)
+                    && dst_now.matches_same_source(&src_now)
+                {
                     let _ = std::fs::remove_file(dst);
                 }
                 Err(MoveError::Other(anyhow!(
@@ -1624,11 +1676,20 @@ fn move_file_safe(src: &Path, dst: &Path) -> Result<MoveOutcome, MoveError> {
                 std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            if std::fs::symlink_metadata(dst).is_ok() {
-                return Err(MoveError::AlreadyExists(anyhow!(
-                    "Refusing to overwrite existing path '{}' during rename",
-                    dst.display()
-                )));
+            match std::fs::symlink_metadata(dst) {
+                Err(me) if me.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(MoveError::AlreadyExists(anyhow!(
+                        "Refusing to overwrite existing path '{}' during rename",
+                        dst.display()
+                    )));
+                }
+                Err(me) => {
+                    return Err(MoveError::Other(anyhow!(
+                        "Failed inspecting destination '{}' before fallback rename: {me}",
+                        dst.display()
+                    )));
+                }
             }
             match std::fs::rename(src, dst) {
                 Ok(()) => {
@@ -1686,10 +1747,37 @@ fn stage_file_to_unique_temp(src: &Path, planned_temp: &Path) -> Result<(PathBuf
     ))
 }
 
+/// Returns `Some(false)` iff `dir` is a lexical descendant of `base` whose intermediate and leaf
+/// directory components under `base` are ALL real non-symlink directories; `Some(true)` if any
+/// component traverses a symlink / non-dir / `..`; `None` if `dir` does not start with `base`.
+fn path_traverses_symlink_under(base: &Path, dir: &Path) -> Option<bool> {
+    let rel = dir.strip_prefix(base).ok()?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                    return Some(true);
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Some(true);
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
 /// Remove empty directories vacated by cross-directory moves strictly inside `output_dir`,
-/// sorted deepest-first. Canonicalizes `output_dir` and every candidate directory to guarantee
-/// strict descendant containment (never lexical `starts_with` alone) and never removes
-/// `output_dir`, `.fav`, `.fav-tmp`, symlinks, or non-empty dirs (F1).
+/// sorted deepest-first. Inspects every component from `output_dir` down to each vacated dir via
+/// `symlink_metadata` BEFORE canonicalizing (P2-15) so internal directory symlinks are never
+/// followed or broken, and verifies strict canonical containment before removing real empty dirs
+/// (never removing `output_dir`, `.fav`, `.fav-tmp`, symlinks, or non-empty dirs) (F1).
 fn prune_vacated_empty_dirs(output_dir: &Path, vacated: &BTreeSet<PathBuf>) -> usize {
     let Ok(canon_output_dir) = std::fs::canonicalize(output_dir) else {
         return 0;
@@ -1697,6 +1785,12 @@ fn prune_vacated_empty_dirs(output_dir: &Path, vacated: &BTreeSet<PathBuf>) -> u
 
     let mut unique_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for d in vacated {
+        let traverses_symlink = path_traverses_symlink_under(output_dir, d)
+            .or_else(|| path_traverses_symlink_under(&canon_output_dir, d))
+            .unwrap_or(true);
+        if traverses_symlink {
+            continue;
+        }
         let Ok(canon_d) = std::fs::canonicalize(d) else {
             continue;
         };
@@ -2196,6 +2290,46 @@ async fn persist_legacy_backfill_page_tx(
             .await?;
     }
 
+    // P2-14: Persist refreshed `media.title` and valid `media.bv_id` atomically with the
+    // backfilled page rows so a follow-up `fav rename` is idempotent instead of flipping back to
+    // a stale SQLite title. Guard `media.bv_id` against UNIQUE constraint collisions inside `&txn`.
+    let safe_bvid = if let Some(ref bvid) = plan.refreshed_bvid {
+        let conflict = media::Entity::find()
+            .filter(
+                Condition::all()
+                    .add(media::Column::BvId.eq(bvid.as_str()))
+                    .add(media::Column::Id.ne(media_id)),
+            )
+            .one(&txn)
+            .await?;
+        if let Some(other) = conflict {
+            warn!(
+                media_id,
+                other_media_id = other.id,
+                bvid = %bvid,
+                "Skipping media.bv_id update during legacy backfill due to UNIQUE collision with another row"
+            );
+            None
+        } else {
+            Some(bvid.clone())
+        }
+    } else {
+        None
+    };
+
+    if plan.refreshed_title.is_some() || safe_bvid.is_some() {
+        let mut update = media::Entity::update_many()
+            .col_expr(media::Column::UpdatedAt, Expr::value(Some(now)))
+            .filter(media::Column::Id.eq(media_id));
+        if let Some(ref title) = plan.refreshed_title {
+            update = update.col_expr(media::Column::Title, Expr::value(title.clone()));
+        }
+        if let Some(bvid) = safe_bvid {
+            update = update.col_expr(media::Column::BvId, Expr::value(bvid));
+        }
+        update.exec(&txn).await?;
+    }
+
     if plan.has_unmatched_pages {
         media::Entity::update_many()
             .col_expr(
@@ -2313,8 +2447,14 @@ async fn rename_with_report_inner(
     };
     validate_rename_scope(ctx, &opts, &target_media_ids).await?;
 
-    // Build scoped set of Completed medias.
-    let mut scoped_medias = ctx.db.completed_medias(!opts.include_inactive).await?;
+    // Build scoped set of reconcilable medias (all `Completed` medias plus partial
+    // `Pending`/`Failed`/`Downloading` medias that already have >= 1 `Completed` `media_page` row,
+    // so interrupted partial legacy backfills and partially downloaded videos can still rename
+    // their completed pages while leaving `Pending`/`Failed` pages untouched) (P2-13).
+    let mut scoped_medias = ctx
+        .db
+        .reconcilable_medias(!opts.include_inactive, true)
+        .await?;
     if !target_media_ids.is_empty() {
         let allowed: HashSet<i64> = target_media_ids.iter().copied().collect();
         scoped_medias.retain(|m| allowed.contains(&m.id));
@@ -2348,7 +2488,7 @@ async fn rename_with_report_inner(
 
     let reconcile_opts = ReconcileOptions {
         layer1_only: !opts.recheck,
-        include_partial_media_pages: false,
+        include_partial_media_pages: true,
         deep: opts.deep,
         sound_only_hint: ctx.effective_sound_only(false),
         ..Default::default()
@@ -2686,27 +2826,54 @@ async fn rename_with_report_inner(
         }
     }
 
-    // Helper for F19 + F20: verify 1-to-1 correspondence against `/view` `info.pages` and emit
-    // transactional `BackfillLegacyPage` candidates carrying the full `BackfillMediaPlan` so
-    // matched + unmatched sibling pages are committed atomically without silent orphaning.
+    // Helper for F19 + F20 + P2-14 + P2-17: verify 1-to-1 correspondence against `/view`
+    // `info.pages`, emit transactional `BackfillLegacyPage` candidates carrying the full
+    // `BackfillMediaPlan` (including refreshed title/BVID), and surface unmatched remote siblings
+    // as `SkippedMissing` items in preview/JSON reports.
     let try_backfill_legacy_with_view = async |m: &media::Model,
                                                info: &MediaInfoData,
                                                full_paths: &[PathBuf],
                                                up_id: Option<i64>,
                                                up_name: Option<&str>,
                                                out_candidates: &mut Vec<CandidateMove>,
+                                               out_pre_skipped: &mut Vec<RenameItem>,
                                                nested_hint_count: &mut usize|
            -> bool {
-        let eff_title = if !info.title.trim().is_empty() {
-            info.title.as_str()
-        } else {
-            m.title.as_str()
+        let refreshed_title = (!info.title.trim().is_empty()).then(|| info.title.clone());
+        let refreshed_bvid = {
+            let trimmed = info.bvid.trim();
+            if crate::id_parse::bvid_to_aid(trimmed) == Some(m.id) {
+                let mut bytes = trimmed.as_bytes().to_vec();
+                bytes[0] = b'B';
+                bytes[1] = b'V';
+                match String::from_utf8(bytes) {
+                    Ok(normalized) => {
+                        let collides = ctx
+                            .db
+                            .get_media_by_bvid(&normalized)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|other| other.id != m.id);
+                        if collides {
+                            warn!(
+                                media_id = m.id,
+                                bvid = %normalized,
+                                "Skipping refreshed bv_id because another media row already holds it"
+                            );
+                            None
+                        } else {
+                            Some(normalized)
+                        }
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
         };
-        let eff_bvid = if !info.bvid.trim().is_empty() {
-            info.bvid.as_str()
-        } else {
-            m.bv_id.as_str()
-        };
+        let eff_title = refreshed_title.as_deref().unwrap_or(m.title.as_str());
+        let eff_bvid = refreshed_bvid.as_deref().unwrap_or(m.bv_id.as_str());
         // F8: refuse if any legacy candidate file is already referenced by a completed `media_page`.
         if full_paths
             .iter()
@@ -2744,9 +2911,30 @@ async fn rename_with_report_inner(
             })
             .collect();
         let has_unmatched_pages = page_seeds.iter().any(|s| s.matched_pre_move.is_none());
+        // P2-17: report every unmatched remote sibling page explicitly as `SkippedMissing`.
+        for seed in &page_seeds {
+            if seed.matched_pre_move.is_none() {
+                out_pre_skipped.push(RenameItem {
+                    media_id: m.id,
+                    bv_id: eff_bvid.to_owned(),
+                    cid: Some(seed.cid),
+                    page: Some(seed.page),
+                    old_path: None,
+                    new_path: None,
+                    status: RenameItemStatus::SkippedMissing,
+                    two_phase: false,
+                    detail: Some(
+                        "remote sibling page missing on disk (seeded as Pending; run `fav pull` to download)"
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
         let backfill_plan = Arc::new(BackfillMediaPlan {
             pages: page_seeds,
             has_unmatched_pages,
+            refreshed_title: refreshed_title.clone(),
+            refreshed_bvid: refreshed_bvid.clone(),
         });
 
         let total_pages = info.pages.len();
@@ -2835,6 +3023,7 @@ async fn rename_with_report_inner(
                     up_id,
                     up_name,
                     &mut candidates,
+                    &mut pre_skipped,
                     &mut by_up_nested_hint_count,
                 )
                 .await
@@ -2905,6 +3094,7 @@ async fn rename_with_report_inner(
                 up_id,
                 up_name,
                 &mut candidates,
+                &mut pre_skipped,
                 &mut by_up_nested_hint_count,
             )
             .await
@@ -6288,6 +6478,364 @@ mod tests {
             ctx.db.get_account(1).await.unwrap().state,
             AccountState::Expired.as_str()
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rename_resumes_completed_pages_of_partial_pending_failed_and_downloading_medias() {
+        let (_tmp, out_dir, ctx) = seed_workspace_db().await;
+
+        let cases = [
+            (170_001, "BV17x411w7KC", "PartialPend", MediaState::Pending),
+            (
+                455_017_605,
+                "BV1Q541167Qg",
+                "PartialFail",
+                MediaState::Failed,
+            ),
+            (2, "BV1xx411c7mD", "PartialDl", MediaState::Downloading),
+        ];
+
+        for (aid, bvid, title, state) in cases {
+            ctx.db
+                .upsert_medias([media::Model {
+                    id: aid,
+                    bv_id: bvid.to_owned(),
+                    title: title.to_owned(),
+                    r#type: MediaType::Video.to_string(),
+                    state: state.to_string(),
+                    retry_count: 0,
+                    last_error: None,
+                    updated_at: None,
+                }])
+                .await
+                .unwrap();
+            ctx.db
+                .upsert_media_sets([media_set::Model {
+                    id: aid,
+                    set_id: 10,
+                }])
+                .await
+                .unwrap();
+            ctx.db
+                .upsert_owner_media_ups([media_up::Model {
+                    id: aid,
+                    up_id: 100,
+                    from_up_feed: false,
+                    is_owner: true,
+                }])
+                .await
+                .unwrap();
+
+            let p1_name = format!("{aid}-{title}(1)-One.mp4");
+            let p1_path = out_dir.join(&p1_name);
+            std::fs::write(&p1_path, b"completed-p1").unwrap();
+            let (sz, ino) = file_size_and_inode(&p1_path);
+            ctx.db
+                .mark_page_completed(aid, aid * 10 + 1, 1, "One".to_owned(), p1_name, sz, ino)
+                .await
+                .unwrap();
+            // P2 is still Failed/Pending with no file on disk -> must remain untouched!
+            ctx.db
+                .mark_page_failed(aid, aid * 10 + 2, 2, "Two".to_owned())
+                .await
+                .unwrap();
+        }
+
+        let report = rename_with_report(
+            &ctx,
+            RenameOptions {
+                style: Some(FilenameStyle::Readable),
+                output_dir: Some(out_dir.clone()),
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.renamed, 3, "report: {report:?}");
+        assert_eq!(report.skipped_missing, 0);
+        assert_eq!(report.failed, 0);
+
+        for (aid, bvid, title, expected_state) in cases {
+            let expected_name = format!("影视飓风 - {title} - P01 One [{bvid}].mp4");
+            assert!(
+                out_dir.join(&expected_name).is_file(),
+                "missing renamed P1 '{expected_name}'"
+            );
+            assert_eq!(
+                ctx.db.get_media(aid).await.unwrap().state,
+                expected_state.as_str(),
+                "partial parent media state must remain unchanged"
+            );
+            let pages = ctx.db.pages_for_media(aid).await.unwrap();
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0].state, MediaPageState::Completed.as_str());
+            assert_eq!(pages[0].local_path.as_deref(), Some(expected_name.as_str()));
+            assert_eq!(pages[1].state, MediaPageState::Failed.as_str());
+            assert_eq!(pages[1].local_path, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_vacated_empty_dirs_skips_internal_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("output");
+        let real_dir = out_dir.join("real");
+        let nested_real = real_dir.join("sub");
+        std::fs::create_dir_all(&nested_real).unwrap();
+        let alias = out_dir.join("alias");
+        std::os::unix::fs::symlink(&real_dir, &alias).unwrap();
+
+        // Both direct symlink (`output/alias`) and child-through-symlink (`output/alias/sub`)
+        // must be skipped BEFORE canonicalizing so `output/real` is NOT deleted and `output/alias`
+        // never becomes dangling!
+        let mut vacated = BTreeSet::new();
+        vacated.insert(alias.clone());
+        vacated.insert(alias.join("sub"));
+
+        let pruned = prune_vacated_empty_dirs(&out_dir, &vacated);
+        assert_eq!(
+            pruned, 0,
+            "must not prune through internal directory symlink"
+        );
+        assert!(real_dir.is_dir(), "symlink target output/real must survive");
+        assert!(
+            nested_real.is_dir(),
+            "nested target output/real/sub must survive"
+        );
+        assert!(
+            std::fs::metadata(&alias).is_ok(),
+            "output/alias symlink must not become dangling"
+        );
+
+        // Real non-symlink empty dirs strictly inside `output` still prune normally.
+        let real_vacated = BTreeSet::from([nested_real.clone()]);
+        let pruned_real = prune_vacated_empty_dirs(&out_dir, &real_vacated);
+        assert_eq!(pruned_real, 2);
+        assert!(!real_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_identity_detects_in_place_edit_and_hardlink_tolerates_nlink_ctime_bump() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mp4");
+        std::fs::write(&src, b"original-16-byte").unwrap();
+        let before_meta = std::fs::symlink_metadata(&src).unwrap();
+        let before_id = FileIdentity::from_metadata(&before_meta);
+
+        // 1. P2-4: `hard_link` bumps Unix `st_nlink`/`ctime`, so `matches_same_hardlink` still
+        //    recognizes the linked inode while rejecting a replaced `dst`.
+        let linked = tmp.path().join("linked.mp4");
+        std::fs::hard_link(&src, &linked).unwrap();
+        let linked_meta = std::fs::symlink_metadata(&linked).unwrap();
+        let linked_id = FileIdentity::from_metadata(&linked_meta);
+        assert!(linked_id.matches_same_hardlink(&before_id));
+
+        let replacement = tmp.path().join("replacement.mp4");
+        std::fs::write(&replacement, b"original-16-byte").unwrap();
+        let repl_id =
+            FileIdentity::from_metadata(&std::fs::symlink_metadata(&replacement).unwrap());
+        assert!(!repl_id.matches_same_hardlink(&before_id));
+        assert!(!repl_id.matches_same_source(&linked_id));
+        std::fs::remove_file(&linked).unwrap();
+
+        // 2. P2-5: In-place edit preserving inode AND exact byte length updates mtime/ctime ->
+        //    `unlink_verified_cross_device_source` refuses to unlink the modified original!
+        let snap_id = FileIdentity::from_metadata(&std::fs::symlink_metadata(&src).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            use std::io::Seek as _;
+            let mut f = OpenOptions::new().write(true).open(&src).unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(b"MODIFIED-16-byte").unwrap();
+            f.sync_all().unwrap();
+        }
+        let edited_id = FileIdentity::from_metadata(&std::fs::symlink_metadata(&src).unwrap());
+        assert_eq!(edited_id.dev, snap_id.dev);
+        assert_eq!(edited_id.ino, snap_id.ino);
+        assert_eq!(edited_id.len, snap_id.len);
+        assert!(
+            !edited_id.matches_same_source(&snap_id),
+            "same-inode same-len in-place edit must fail matches_same_source"
+        );
+
+        let err = unlink_verified_cross_device_source(&PendingCrossDeviceUnlink {
+            src_path: src.clone(),
+            expected_identity: snap_id,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("file identity changed"));
+        assert_eq!(std::fs::read(&src).unwrap(), b"MODIFIED-16-byte");
+    }
+
+    #[tokio::test]
+    async fn legacy_backfill_rejects_mismatched_bvid_and_guards_unique_bvid_collision() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let (_tmp, out_dir, mut ctx) = seed_workspace_db().await;
+
+        // 1. Direct transactional test for `persist_legacy_backfill_page_tx`: another media row
+        //    (`id = 9999`) already occupies `BV17x411w7KC` -> must NOT roll back on UNIQUE error;
+        //    commits `media_page` and `media.title` cleanly while skipping `bv_id` update!
+        add_completed_media(&ctx, 10, 9_999, "BV17x411w7KC", "OtherHolder", Some(100)).await;
+        add_completed_media(&ctx, 10, 170_001, "av170001", "OldTitle", Some(100)).await;
+
+        let bf_plan = BackfillMediaPlan {
+            pages: vec![BackfillPageSeed {
+                cid: 5001,
+                page: 1,
+                part: "P1".to_owned(),
+                matched_pre_move: Some(("170001-OldTitle.mp4".to_owned(), Some(10), None)),
+            }],
+            has_unmatched_pages: false,
+            refreshed_title: Some("UpdatedTitle".to_owned()),
+            refreshed_bvid: Some("BV17x411w7KC".to_owned()),
+        };
+        persist_legacy_backfill_page_tx(
+            &ctx.db,
+            170_001,
+            5001,
+            1,
+            "P1",
+            "影视飓风 - UpdatedTitle [BV17x411w7KC].mp4".to_owned(),
+            Some(10),
+            None,
+            &bf_plan,
+        )
+        .await
+        .expect("UNIQUE bv_id collision must not roll back legacy backfill transaction");
+
+        let m1 = ctx.db.get_media(170_001).await.unwrap();
+        assert_eq!(m1.title, "UpdatedTitle");
+        assert_eq!(
+            m1.bv_id, "av170001",
+            "colliding bv_id must be skipped safely"
+        );
+        assert_eq!(ctx.db.pages_for_media(170_001).await.unwrap().len(), 1);
+
+        // 2. End-to-end `rename --fetch-missing-meta`:
+        //    - Media 455017605 (`av455017605`): `/view` returns a MISMATCHED BVID (`BV1xx411c7mD`,
+        //      which decodes to aid=2 != 455017605) -> MUST NOT overwrite `media.bv_id` or put
+        //      `BV1xx411c7mD` into filename!
+        //    - Media 2 (`av2`): `/view` returns valid `BV1xx411c7mD`, ALREADY occupied by row 8888
+        //      -> MUST succeed cleanly, update `media.title` and `media_page`, and skip `bv_id`!
+        add_completed_media(
+            &ctx,
+            10,
+            455_017_605,
+            "av455017605",
+            "StaleMismatch",
+            Some(100),
+        )
+        .await;
+        add_completed_media(&ctx, 10, 8_888, "BV1xx411c7mD", "HolderTwo", Some(100)).await;
+        add_completed_media(&ctx, 10, 2, "av2", "StaleCollide", Some(100)).await;
+
+        std::fs::write(out_dir.join("455017605-StaleMismatch.mp4"), b"mismatched").unwrap();
+        std::fs::write(out_dir.join("2-StaleCollide.mp4"), b"colliding").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let body = if path == "/x/web-interface/nav" {
+                        r#"{"code":0,"data":{"isLogin":true,"mid":1,"uname":"Alice","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#
+                    } else if path == "/x/web-interface/wbi/view" {
+                        if query.contains("aid=455017605") {
+                            r#"{"code":0,"message":"0","data":{"aid":455017605,"bvid":"BV1xx411c7mD","title":"FreshMismatch","owner":{"mid":100,"name":"影视飓风"},"pages":[{"cid":7001,"page":1,"part":"P1"}]}}"#
+                        } else {
+                            r#"{"code":0,"message":"0","data":{"aid":2,"bvid":"BV1xx411c7mD","title":"FreshCollide","owner":{"mid":100,"name":"影视飓风"},"pages":[{"cid":7002,"page":1,"part":"P1"}]}}"#
+                        }
+                    } else {
+                        r#"{"code":0,"data":{}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let origin_url = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
+        ctx.api_config = BiliClientConfig {
+            api_base_url: origin_url.clone(),
+            passport_base_url: origin_url,
+            min_request_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+
+        let rep = rename_with_report(
+            &ctx,
+            RenameOptions {
+                targets: vec!["455017605".to_owned(), "2".to_owned()],
+                style: Some(FilenameStyle::Readable),
+                fetch_missing_meta: true,
+                output_dir: Some(out_dir.clone()),
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.renamed, 2, "report: {rep:?}");
+        assert_eq!(rep.failed, 0);
+
+        let m_mis = ctx.db.get_media(455_017_605).await.unwrap();
+        assert_eq!(m_mis.title, "FreshMismatch");
+        assert_eq!(
+            m_mis.bv_id, "av455017605",
+            "mismatched remote BVID must be rejected"
+        );
+        assert!(
+            out_dir
+                .join("影视飓风 - FreshMismatch [BV1Q541167Qg].mp4")
+                .is_file(),
+            "filename must use aid_to_bvid(455017605), NOT mismatched BV1xx411c7mD"
+        );
+
+        let m_col = ctx.db.get_media(2).await.unwrap();
+        assert_eq!(m_col.title, "FreshCollide");
+        assert_eq!(
+            m_col.bv_id, "av2",
+            "conflicting BVID owned by row 8888 must be skipped cleanly"
+        );
+        assert!(
+            out_dir
+                .join("影视飓风 - FreshCollide [BV1xx411c7mD].mp4")
+                .is_file()
+        );
+        assert_eq!(ctx.db.pages_for_media(2).await.unwrap().len(), 1);
 
         server_task.abort();
     }

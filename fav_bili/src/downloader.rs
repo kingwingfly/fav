@@ -42,6 +42,8 @@ pub struct StreamDownloadParams {
     /// always removed on drop (success, error, mux failure, or cancellation).
     pub ephemeral_staging: bool,
     pub filename_style: FilenameStyle,
+    /// When `true`, refuse to overwrite an already-existing destination file (defaults to `false`).
+    pub no_overwrite: bool,
 }
 
 impl Default for StreamDownloadParams {
@@ -55,6 +57,7 @@ impl Default for StreamDownloadParams {
             try_look: false,
             ephemeral_staging: false,
             filename_style: FilenameStyle::Legacy,
+            no_overwrite: false,
         }
     }
 }
@@ -331,6 +334,66 @@ pub async fn fetch_page_playurl(
     client.dash_playurl_with(&payload).await
 }
 
+/// Resolve the exact final output path that [`download_and_mux_page`] will write for `target`
+/// and `dash_data` (returns `None` if `dash_data` has no playable streams).
+pub(crate) fn resolve_download_output_path(
+    target: &PageTarget<'_>,
+    dash_data: &DashData,
+    output_dir: &Path,
+    params: &StreamDownloadParams,
+) -> Option<PathBuf> {
+    let ext = if let Some(ref dash) = dash_data.dash {
+        if params.sound_only {
+            let best_audio = select_best_audio(dash)?;
+            params
+                .audio_format
+                .extension()
+                .unwrap_or_else(|| best_audio.preferred_audio_extension())
+        } else {
+            let best_video = select_video_stream(
+                &dash.video,
+                params.clarity,
+                params.codec.map(|c| c.codecid()),
+            );
+            let best_audio = select_best_audio(dash);
+            if best_video.is_some() {
+                "mp4"
+            } else {
+                best_audio?.preferred_audio_extension()
+            }
+        }
+    } else if !dash_data.durl.is_empty() {
+        if params.sound_only {
+            params.audio_format.extension().unwrap_or("m4a")
+        } else {
+            "mp4"
+        }
+    } else {
+        return None;
+    };
+    let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
+    Some(output_dir.join(rendered.rel_path))
+}
+
+fn is_empty_regular_file(meta: &std::fs::Metadata) -> bool {
+    !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() == 0
+}
+
+async fn ensure_destination_not_occupied(output_path: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(output_path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if is_empty_regular_file(&meta) => Ok(()),
+        Ok(_) => Err(anyhow!(
+            "Refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+            output_path.display()
+        )),
+        Err(e) => Err(anyhow!(
+            "Failed inspecting output destination '{}': {e}",
+            output_path.display()
+        )),
+    }
+}
+
 /// Download stream(s) for a single page into `tmp_dir` (never `/tmp`), mux atomically into
 /// `output_dir`, embed `fav:aid=...;cid=...` metadata, clean up `.part` files, and return file info.
 #[allow(clippy::too_many_arguments)]
@@ -363,6 +426,11 @@ pub async fn download_and_mux_page(
                 .audio_format
                 .extension()
                 .unwrap_or_else(|| best_audio.preferred_audio_extension());
+            let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
+            let output_path = output_dir.join(&rendered.rel_path);
+            if params.no_overwrite {
+                ensure_destination_not_occupied(&output_path).await?;
+            }
             let a_part = build_staging_part_path(
                 tmp_dir,
                 target.aid,
@@ -384,9 +452,6 @@ pub async fn download_and_mux_page(
             finish_pb(pb);
             res?;
 
-            let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
-            let output_path = output_dir.join(&rendered.rel_path);
-
             muxer
                 .mux(MuxRequest {
                     video: None,
@@ -396,6 +461,7 @@ pub async fn download_and_mux_page(
                     source_video_codec: None,
                     source_audio_codec: Some(best_audio.codecs.clone()),
                     metadata_comment: comment_tag,
+                    no_overwrite: params.no_overwrite,
                 })
                 .await?;
 
@@ -425,6 +491,12 @@ pub async fn download_and_mux_page(
                 .map(|a| a.preferred_audio_extension())
                 .unwrap_or("m4a")
         };
+
+        let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
+        let output_path = output_dir.join(&rendered.rel_path);
+        if params.no_overwrite {
+            ensure_destination_not_occupied(&output_path).await?;
+        }
 
         let v_part = best_video.as_ref().map(|v| {
             build_staging_part_path(
@@ -521,9 +593,6 @@ pub async fn download_and_mux_page(
             _ => unreachable!("stream and part path options are constructed together"),
         }
 
-        let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
-        let output_path = output_dir.join(&rendered.rel_path);
-
         muxer
             .mux(MuxRequest {
                 video: v_part.clone(),
@@ -533,6 +602,7 @@ pub async fn download_and_mux_page(
                 source_video_codec: best_video.as_ref().and_then(video_codec_hint),
                 source_audio_codec: best_audio.as_ref().map(|a| a.codecs.clone()),
                 metadata_comment: comment_tag,
+                no_overwrite: params.no_overwrite,
             })
             .await?;
 
@@ -549,6 +619,21 @@ pub async fn download_and_mux_page(
 
     // Legacy non-DASH `durl` fallback.
     if let Some(durl) = dash_data.durl.first() {
+        let (ext, audio_format) = if params.sound_only {
+            (
+                params.audio_format.extension().unwrap_or("m4a"),
+                Some(params.audio_format),
+            )
+        } else {
+            ("mp4", None)
+        };
+
+        let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
+        let output_path = output_dir.join(&rendered.rel_path);
+        if params.no_overwrite {
+            ensure_destination_not_occupied(&output_path).await?;
+        }
+
         let part_path = build_staging_part_path(
             tmp_dir,
             target.aid,
@@ -568,17 +653,6 @@ pub async fn download_and_mux_page(
         finish_pb(pb);
         res?;
 
-        let (ext, audio_format) = if params.sound_only {
-            (
-                params.audio_format.extension().unwrap_or("m4a"),
-                Some(params.audio_format),
-            )
-        } else {
-            ("mp4", None)
-        };
-
-        let rendered = build_media_path(params.filename_style, &target.filename_context(ext));
-        let output_path = output_dir.join(&rendered.rel_path);
         muxer
             .mux(MuxRequest {
                 video: Some(part_path.clone()),
@@ -588,6 +662,7 @@ pub async fn download_and_mux_page(
                 source_video_codec: None,
                 source_audio_codec: None,
                 metadata_comment: comment_tag,
+                no_overwrite: params.no_overwrite,
             })
             .await?;
         let _ = tokio::fs::remove_file(part_path).await;

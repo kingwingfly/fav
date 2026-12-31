@@ -17,7 +17,7 @@ use crate::{
     db::{Db, PullFilter, media_up::real_up_name},
     downloader::{
         PageTarget, StreamDownloadParams, download_and_mux_page, fetch_page_playurl,
-        preview_extension, try_resolve_recorded_path,
+        preview_extension, resolve_download_output_path, try_resolve_recorded_path,
     },
     entity::{media, media_page, media_up, up},
     error::{AppError, AppResult},
@@ -90,8 +90,16 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
     let filename_style = ctx.effective_filename_style(opts.filename_style);
 
     let should_recheck = should_run_recheck(ctx, &opts, &target_aids).await?;
+    let partial_resumable_ids = if !should_recheck && !opts.force {
+        find_partial_resumable_candidate_ids(ctx, &opts, &target_aids).await?
+    } else {
+        HashSet::new()
+    };
+    let run_recheck = should_recheck || !partial_resumable_ids.is_empty();
     let recheck_scope = if should_recheck {
         compute_recheck_scope(ctx, &opts, &target_aids).await?
+    } else if !partial_resumable_ids.is_empty() {
+        Some(partial_resumable_ids)
     } else {
         None
     };
@@ -104,7 +112,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
     };
 
     if opts.dry_run {
-        let recheck_report = if should_recheck {
+        let recheck_report = if run_recheck {
             Some(
                 reconcile_completed_medias_with_options(
                     &ctx.db,
@@ -161,8 +169,9 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         .with_context(|| format!("Failed to create temp directory '{}'", tmp_dir.display()))?;
 
     let mut protected_page_keys: HashSet<(i64, i64)> = HashSet::new();
+    let mut protected_paths: HashSet<PathBuf> = HashSet::new();
 
-    if should_recheck {
+    if run_recheck {
         let report = reconcile_completed_medias_with_options(
             &ctx.db,
             ctx.muxer.as_ref(),
@@ -174,9 +183,37 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         .await?;
         for amb in &report.ambiguous_pages {
             protected_page_keys.insert((amb.media_id, amb.cid));
+            for cand in &amb.candidates {
+                if let Some(full) = try_resolve_recorded_path(&output_dir, cand) {
+                    protected_paths.insert(canonical_path_key(&full));
+                }
+            }
+        }
+        for (_media_id, paths) in &report.ambiguous_legacy_ids {
+            for cand in paths {
+                if let Some(full) = try_resolve_recorded_path(&output_dir, cand) {
+                    protected_paths.insert(canonical_path_key(&full));
+                }
+            }
         }
         for unv in &report.unverified_pages {
             protected_page_keys.insert((unv.media_id, unv.cid));
+        }
+        for path in report.verified_page_paths.values() {
+            protected_paths.insert(canonical_path_key(path));
+        }
+        for reloc in &report.relocated {
+            if !reloc.new_full_path.as_os_str().is_empty() {
+                protected_paths.insert(canonical_path_key(&reloc.new_full_path));
+            } else if let Some(full) = try_resolve_recorded_path(&output_dir, &reloc.new_local_path)
+            {
+                protected_paths.insert(canonical_path_key(&full));
+            }
+        }
+        for ml in &report.matched_legacy {
+            for full in &ml.full_paths {
+                protected_paths.insert(canonical_path_key(full));
+            }
         }
         let applied = apply_reconciliation(&ctx.db, &report).await?;
         if applied.relinked_pages > 0 {
@@ -233,7 +270,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                 report.total_ambiguous_items(),
                 report.total_unverified_items()
             );
-        } else {
+        } else if should_recheck {
             info!(
                 "Recheck verified {} active completed item(s) on disk; 0 missing.",
                 report.total_verified()
@@ -241,7 +278,23 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         }
     }
 
+    // P2-1: Preload all intact completed page paths across DB so non-force downloads can never
+    // overwrite another completed page's file if remote metadata changes or pages reorder.
+    if !opts.force {
+        for cp in ctx.db.all_completed_pages().await? {
+            if let Some(raw) = cp.local_path.as_deref()
+                && let Some(full) = try_resolve_recorded_path(&output_dir, raw)
+                && std::fs::metadata(&full)
+                    .ok()
+                    .is_some_and(|m| m.is_file() && m.len() > 0)
+            {
+                protected_paths.insert(canonical_path_key(&full));
+            }
+        }
+    }
+
     let protected_page_keys = Arc::new(protected_page_keys);
+    let protected_paths = Arc::new(protected_paths);
 
     let jobs = ctx.effective_jobs(opts.jobs);
     let stream_params = Arc::new(StreamDownloadParams {
@@ -253,6 +306,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
         try_look: false,
         ephemeral_staging: false,
         filename_style,
+        no_overwrite: !opts.force,
     });
     let global_cancel = CancellationToken::new();
 
@@ -343,6 +397,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                 let in_flight = in_flight.clone();
                 let remaining_accounts = remaining_account_ids.clone();
                 let protected_pages = protected_page_keys.clone();
+                let protected_paths = protected_paths.clone();
                 let force = opts.force;
                 async move {
                     if token.is_cancelled() {
@@ -360,6 +415,7 @@ pub async fn pull(ctx: &AppContext, opts: PullOptions) -> AppResult<()> {
                         &in_flight,
                         &remaining_accounts,
                         &protected_pages,
+                        &protected_paths,
                     )
                     .await;
                     (media_row.id, outcome)
@@ -585,6 +641,28 @@ async fn should_run_recheck(
     Ok(false)
 }
 
+fn canonical_path_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn find_partial_resumable_candidate_ids(
+    ctx: &AppContext,
+    opts: &PullOptions,
+    target_aids: &[i64],
+) -> Result<HashSet<i64>> {
+    let resumable = query_pull_candidates(ctx, opts, target_aids, None, None).await?;
+    if resumable.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let candidate_ids: Vec<i64> = resumable.iter().map(|m| m.id).collect();
+    let pages = ctx.db.pages_for_media_ids(&candidate_ids).await?;
+    Ok(pages
+        .into_iter()
+        .filter(|p| p.state == MediaPageState::Completed.as_str())
+        .map(|p| p.media_id)
+        .collect())
+}
+
 async fn compute_recheck_scope(
     ctx: &AppContext,
     opts: &PullOptions,
@@ -608,6 +686,7 @@ async fn compute_recheck_scope(
             m.state == MediaState::Completed.as_str()
                 || m.state == MediaState::Pending.as_str()
                 || m.state == MediaState::Failed.as_str()
+                || m.state == MediaState::Downloading.as_str()
         })
         .map(|m| m.id)
         .collect();
@@ -635,6 +714,7 @@ async fn download_media(
     in_flight: &Mutex<HashSet<i64>>,
     remaining_account_ids: &[i64],
     protected_page_keys: &HashSet<(i64, i64)>,
+    protected_paths: &HashSet<PathBuf>,
 ) -> MediaOutcome {
     match MediaType::from_str(&media_row.r#type) {
         Ok(MediaType::Video) => {}
@@ -669,6 +749,7 @@ async fn download_media(
         cancel,
         remaining_account_ids,
         protected_page_keys,
+        protected_paths,
     )
     .await;
     {
@@ -690,6 +771,7 @@ async fn download_video_media(
     cancel: CancellationToken,
     remaining_account_ids: &[i64],
     protected_page_keys: &HashSet<(i64, i64)>,
+    protected_paths: &HashSet<PathBuf>,
 ) -> MediaOutcome {
     if let Err(e) = ctx
         .db
@@ -873,6 +955,27 @@ async fn download_video_media(
             total_pages,
             part: &part,
         };
+
+        // P2-1: Refuse to overwrite any protected candidate path (ambiguous/unverified candidate
+        // or intact completed page owned by another page/media) when `!force`.
+        if !force
+            && let Some(resolved_out) =
+                resolve_download_output_path(&target, &dash_data, output_dir, stream_params)
+            && protected_paths.contains(&canonical_path_key(&resolved_out))
+        {
+            let err_msg = format!(
+                "Refusing to overwrite protected file '{}' while downloading media<{} {}> page {page} (owned by another completed, ambiguous, or unverified page; pass --force to overwrite)",
+                resolved_out.display(),
+                media_row.id,
+                media_title
+            );
+            let _ = ctx
+                .db
+                .mark_page_failed(media_row.id, cid, page as i32, part)
+                .await;
+            let _ = ctx.db.record_media_failure(media_row.id, &err_msg).await;
+            return MediaOutcome::Failed(err_msg);
+        }
 
         let page_res = download_and_mux_page(
             client,
@@ -1058,7 +1161,7 @@ async fn query_pull_candidates(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_pull_dry_run(
+async fn build_pull_dry_run_lines(
     ctx: &AppContext,
     opts: &PullOptions,
     target_aids: &[i64],
@@ -1067,7 +1170,7 @@ async fn run_pull_dry_run(
     audio_format: AudioFormat,
     filename_style: FilenameStyle,
     recheck_report: Option<&ReconcileReport>,
-) -> AppResult<()> {
+) -> AppResult<(usize, Vec<String>)> {
     let mut candidates = query_pull_candidates(ctx, opts, target_aids, None, opts.limit).await?;
     let mut existing_ids: BTreeSet<i64> = candidates.iter().map(|m| m.id).collect();
 
@@ -1138,13 +1241,18 @@ async fn run_pull_dry_run(
                 .collect()
         })
         .unwrap_or_default();
+    let verified_page_pairs: HashSet<(i64, i64)> = recheck_report
+        .map(|rep| {
+            rep.verified_page_paths
+                .keys()
+                .copied()
+                .chain(rep.relocated.iter().map(|r| (r.media_id, r.cid)))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let ext = preview_extension(sound_only, audio_format);
-    eprintln!(
-        "[dry-run] Output directory: {} ({} tracked candidate(s), style={filename_style})",
-        output_dir.display(),
-        candidates.len()
-    );
+    let mut lines = Vec::new();
     for m in &candidates {
         let up_entry = primary_ups.get(&m.id);
         let up_id = up_entry.map(|(id, _)| *id);
@@ -1163,8 +1271,24 @@ async fn run_pull_dry_run(
                                 || missing_page_pairs.contains(&(m.id, p.cid))))
                 })
                 .collect();
+            // P2-18: NEVER fall back to printing a protected (or already verified) page when
+            // `pending_or_missing` is empty.
             let preview_pages: Vec<&media_page::Model> = if pending_or_missing.is_empty() {
-                vec![&pages[0]]
+                let fallback = pages.iter().find(|p| {
+                    !protected_page_pairs.contains(&(m.id, p.cid))
+                        && !verified_page_pairs.contains(&(m.id, p.cid))
+                });
+                if fallback.is_none()
+                    && pages
+                        .iter()
+                        .any(|p| protected_page_pairs.contains(&(m.id, p.cid)))
+                {
+                    eprintln!(
+                        "[dry-run] Skipping media<{} {}>: no eligible non-protected known page(s) to download",
+                        m.id, m.title
+                    );
+                }
+                fallback.into_iter().collect()
             } else {
                 pending_or_missing
             };
@@ -1184,17 +1308,13 @@ async fn run_pull_dry_run(
                         ext,
                     },
                 );
-                if !write_stdout_line(&format!(
+                lines.push(format!(
                     "{}\t{}\t{}\t{}",
                     m.id,
                     m.bv_id,
                     m.state,
                     output_dir.join(&rendered.rel_path).display()
-                ))
-                .map_err(AppError::runtime)?
-                {
-                    return Ok(());
-                }
+                ));
             }
         } else {
             let rendered = build_media_path(
@@ -1212,17 +1332,47 @@ async fn run_pull_dry_run(
                     ext,
                 },
             );
-            if !write_stdout_line(&format!(
+            lines.push(format!(
                 "{}\t{}\t{}\t{}",
                 m.id,
                 m.bv_id,
                 m.state,
                 output_dir.join(&rendered.rel_path).display()
-            ))
-            .map_err(AppError::runtime)?
-            {
-                return Ok(());
-            }
+            ));
+        }
+    }
+    Ok((candidates.len(), lines))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pull_dry_run(
+    ctx: &AppContext,
+    opts: &PullOptions,
+    target_aids: &[i64],
+    output_dir: &Path,
+    sound_only: bool,
+    audio_format: AudioFormat,
+    filename_style: FilenameStyle,
+    recheck_report: Option<&ReconcileReport>,
+) -> AppResult<()> {
+    let (candidate_count, lines) = build_pull_dry_run_lines(
+        ctx,
+        opts,
+        target_aids,
+        output_dir,
+        sound_only,
+        audio_format,
+        filename_style,
+        recheck_report,
+    )
+    .await?;
+    eprintln!(
+        "[dry-run] Output directory: {} ({candidate_count} tracked candidate(s), style={filename_style})",
+        output_dir.display(),
+    );
+    for line in lines {
+        if !write_stdout_line(&line).map_err(AppError::runtime)? {
+            return Ok(());
         }
     }
     Ok(())
@@ -2725,6 +2875,1072 @@ mod tests {
             pages[1].local_path.as_deref(),
             Some("Up - TwoPart - P02 Two [BV17x411w7KC].mp4")
         );
+
+        server_handle.abort();
+    }
+
+    async fn start_custom_view_pull_server(
+        views: HashMap<i64, String>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<i64>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let requested_playurl_cids = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let req_cids_srv = requested_playurl_cids.clone();
+        let views = Arc::new(views);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let origin = origin.clone();
+                let req_cids = req_cids_srv.clone();
+                let views = views.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let (content_type, body): (&str, Vec<u8>) = if path == "/x/frontend/finger/spi"
+                    {
+                        (
+                            "application/json",
+                            r#"{"code":0,"message":"0","data":{"b_3":"B3","b_4":"B4"}}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path == "/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket" {
+                        (
+                            "application/json",
+                            r#"{"code":0,"message":"0","data":{"ticket":"t","created_at":1,"ttl":3600}}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path == "/x/web-interface/nav" {
+                        (
+                            "application/json",
+                            r#"{"code":0,"data":{"isLogin":true,"mid":1,"uname":"Alice","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path == "/x/web-interface/wbi/view" {
+                        let aid = query
+                            .split('&')
+                            .find_map(|pair| pair.split_once('='))
+                            .filter(|(k, _)| *k == "aid")
+                            .and_then(|(_, v)| v.parse::<i64>().ok())
+                            .or_else(|| {
+                                query.split('&').find_map(|pair| {
+                                    let (k, v) = pair.split_once('=')?;
+                                    (k == "aid").then(|| v.parse::<i64>().ok()).flatten()
+                                })
+                            })
+                            .unwrap_or(170_001);
+                        let body = views
+                            .get(&aid)
+                            .cloned()
+                            .unwrap_or_else(|| r#"{"code":-404,"message":"not found"}"#.to_owned());
+                        ("application/json", body.into_bytes())
+                    } else if path == "/x/player/wbi/playurl" {
+                        for pair in query.split('&') {
+                            if let Some(("cid", val)) = pair.split_once('=')
+                                && let Ok(cid) = val.parse::<i64>()
+                            {
+                                req_cids.lock().unwrap().push(cid);
+                            }
+                        }
+                        let body = format!(
+                            r#"{{
+                                "code": 0,
+                                "data": {{
+                                    "quality": 80,
+                                    "dash": {{
+                                        "video": [{{
+                                            "id": 80,
+                                            "baseUrl": "{origin}/stream.m4s",
+                                            "backupUrl": [],
+                                            "mimeType": "video/mp4",
+                                            "codecs": "avc1.640028",
+                                            "bandwidth": 100000,
+                                            "width": 1920,
+                                            "height": 1080,
+                                            "codecid": 7
+                                        }}],
+                                        "audio": []
+                                    }}
+                                }}
+                            }}"#
+                        );
+                        ("application/json", body.into_bytes())
+                    } else if path == "/stream.m4s" {
+                        ("application/octet-stream", b"fresh-stream-bytes".to_vec())
+                    } else {
+                        (
+                            "application/json",
+                            r#"{"code":0,"data":{}}"#.as_bytes().to_vec(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, requested_playurl_cids, handle)
+    }
+
+    async fn seed_active_account_set_and_up(db: &Db) {
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=sess_valid; bili_jct=csrf".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 10,
+            name: "Set10".to_owned(),
+            count: 2,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 10,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+        db.upsert_ups([up::Model {
+            up_id: 99,
+            name: "Up".to_owned(),
+            state: UpState::Inactive.to_string(),
+            sync_complete: false,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pull_after_media_reset_missing_preserves_ambiguous_page_without_recheck() {
+        use crate::action::media::{MediaResetOptions, reset as media_reset};
+
+        let mut views = HashMap::new();
+        views.insert(
+            170_001,
+            r#"{
+                "code": 0,
+                "data": {
+                    "aid": 170001,
+                    "bvid": "BV17x411w7KC",
+                    "title": "TwoPart",
+                    "owner": { "mid": 99, "name": "Up" },
+                    "pages": [
+                        { "cid": 1001, "page": 1, "part": "One", "duration": 10 },
+                        { "cid": 1002, "page": 2, "part": "Two", "duration": 10 }
+                    ]
+                }
+            }"#
+            .to_owned(),
+        );
+        let (addr, req_cids, server_handle) = start_custom_view_pull_server(views).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let dup_dir = out_dir.join("dup");
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+        seed_active_account_set_and_up(&db).await;
+
+        db.upsert_medias([media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "TwoPart".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+        db.upsert_owner_media_ups([media_up::Model {
+            id: 170_001,
+            up_id: 99,
+            from_up_feed: false,
+            is_owner: true,
+        }])
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "One".to_owned(),
+            "missing_dir/old_p1.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1002,
+            2,
+            "Two".to_owned(),
+            "missing_dir/old_p2.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let p1_rendered = out_dir.join("Up - TwoPart - P01 One [BV17x411w7KC].mp4");
+        let p1_dup = dup_dir.join("Up - TwoPart - P01 One [BV17x411w7KC].mp4");
+        std::fs::write(&p1_rendered, b"KEEP_AMBIGUOUS_P1").unwrap();
+        std::fs::write(&p1_dup, b"DUPLICATE_COPY_P1").unwrap();
+
+        let cfg = Config {
+            output_dir: Some(out_dir.clone()),
+            ..Default::default()
+        };
+        let ctx = AppContext::for_test(
+            ws,
+            cfg,
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            mock_client_config(addr),
+        );
+
+        // Step 1: `fav media reset --missing` preserves ambiguous P1, resets missing P2, and sets
+        // parent media back to `Pending`.
+        media_reset(
+            &ctx,
+            MediaResetOptions {
+                missing: true,
+                yes: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ctx.db.get_media(170_001).await.unwrap().state,
+            MediaState::Pending.as_str()
+        );
+
+        // Step 2: Plain `fav pull` (NO `--recheck`!) MUST still reconcile partial candidates,
+        // skip ambiguous P1, preserve `p1_rendered`, and ONLY download P2!
+        pull(
+            &ctx,
+            PullOptions {
+                output_dir: Some(out_dir.clone()),
+                recheck: false,
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*req_cids.lock().unwrap(), vec![1002]);
+        assert_eq!(std::fs::read(&p1_rendered).unwrap(), b"KEEP_AMBIGUOUS_P1");
+        assert!(
+            out_dir
+                .join("Up - TwoPart - P02 Two [BV17x411w7KC].mp4")
+                .is_file()
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_reconciles_and_protects_downloading_partial_media_for_ambiguous_and_relocated() {
+        let mut views = HashMap::new();
+        views.insert(
+            170_001,
+            r#"{
+                "code": 0,
+                "data": {
+                    "aid": 170001,
+                    "bvid": "BV17x411w7KC",
+                    "title": "AmbDownloading",
+                    "owner": { "mid": 99, "name": "Up" },
+                    "pages": [
+                        { "cid": 1001, "page": 1, "part": "One", "duration": 10 },
+                        { "cid": 1002, "page": 2, "part": "Two", "duration": 10 }
+                    ]
+                }
+            }"#
+            .to_owned(),
+        );
+        views.insert(
+            455_017_605,
+            r#"{
+                "code": 0,
+                "data": {
+                    "aid": 455017605,
+                    "bvid": "BV1Q541167Qg",
+                    "title": "RelocDownloading",
+                    "owner": { "mid": 99, "name": "Up" },
+                    "pages": [
+                        { "cid": 2001, "page": 1, "part": "Alpha", "duration": 10 },
+                        { "cid": 2002, "page": 2, "part": "Beta", "duration": 10 }
+                    ]
+                }
+            }"#
+            .to_owned(),
+        );
+        let (addr, req_cids, server_handle) = start_custom_view_pull_server(views).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let dup_dir = out_dir.join("dup");
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+        seed_active_account_set_and_up(&db).await;
+
+        db.upsert_medias([
+            media::Model {
+                id: 170_001,
+                bv_id: "BV17x411w7KC".to_owned(),
+                title: "AmbDownloading".to_owned(),
+                r#type: MediaType::Video.to_string(),
+                state: MediaState::Downloading.to_string(),
+                retry_count: 0,
+                last_error: None,
+                updated_at: None,
+            },
+            media::Model {
+                id: 455_017_605,
+                bv_id: "BV1Q541167Qg".to_owned(),
+                title: "RelocDownloading".to_owned(),
+                r#type: MediaType::Video.to_string(),
+                state: MediaState::Downloading.to_string(),
+                retry_count: 0,
+                last_error: None,
+                updated_at: None,
+            },
+        ])
+        .await
+        .unwrap();
+        db.upsert_media_sets([
+            media_set::Model {
+                id: 170_001,
+                set_id: 10,
+            },
+            media_set::Model {
+                id: 455_017_605,
+                set_id: 10,
+            },
+        ])
+        .await
+        .unwrap();
+        db.upsert_owner_media_ups([
+            media_up::Model {
+                id: 170_001,
+                up_id: 99,
+                from_up_feed: false,
+                is_owner: true,
+            },
+            media_up::Model {
+                id: 455_017_605,
+                up_id: 99,
+                from_up_feed: false,
+                is_owner: true,
+            },
+        ])
+        .await
+        .unwrap();
+
+        // Media 170001 (`Downloading`): ambiguous P1 + pending P2.
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "One".to_owned(),
+            "old/amb_p1.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+        let amb_p1 = out_dir.join("Up - AmbDownloading - P01 One [BV17x411w7KC].mp4");
+        let amb_p1_dup = dup_dir.join("Up - AmbDownloading - P01 One [BV17x411w7KC].mp4");
+        std::fs::write(&amb_p1, b"KEEP_DOWNLOADING_AMB_P1").unwrap();
+        std::fs::write(&amb_p1_dup, b"DUP_DOWNLOADING_AMB_P1!").unwrap();
+
+        // Media 455017605 (`Downloading`): relocated P1 + pending P2.
+        db.mark_page_completed(
+            455_017_605,
+            2001,
+            1,
+            "Alpha".to_owned(),
+            "old/reloc_p1.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+        let reloc_p1 = out_dir.join("Up - RelocDownloading - P01 Alpha [BV1Q541167Qg].mp4");
+        std::fs::write(&reloc_p1, b"EXISTING_RELOCATED_P1").unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            mock_client_config(addr),
+        );
+
+        // Verify `reconcilable_medias` and `compute_recheck_scope` include `Downloading`.
+        let rec_ids: BTreeSet<i64> = ctx
+            .db
+            .reconcilable_medias(true, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(rec_ids, BTreeSet::from([170_001, 455_017_605]));
+        let scoped = compute_recheck_scope(
+            &ctx,
+            &PullOptions {
+                set_ids: vec![10],
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(scoped.contains(&170_001) && scoped.contains(&455_017_605));
+
+        // Scoped `fav pull --set 10 --recheck` reconciles BOTH `Downloading` medias, skips
+        // ambiguous 1001, relinks relocated 2001 without re-downloading it, and downloads ONLY
+        // 1002 and 2002!
+        pull(
+            &ctx,
+            PullOptions {
+                set_ids: vec![10],
+                recheck: true,
+                output_dir: Some(out_dir.clone()),
+                filename_style: Some(FilenameStyle::Readable),
+                jobs: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut downloaded_cids = req_cids.lock().unwrap().clone();
+        downloaded_cids.sort_unstable();
+        assert_eq!(downloaded_cids, vec![1002, 2002]);
+        assert_eq!(std::fs::read(&amb_p1).unwrap(), b"KEEP_DOWNLOADING_AMB_P1");
+        assert_eq!(std::fs::read(&reloc_p1).unwrap(), b"EXISTING_RELOCATED_P1");
+        let p_reloc = ctx.db.pages_for_media(455_017_605).await.unwrap();
+        assert_eq!(
+            p_reloc[0].local_path.as_deref(),
+            Some("Up - RelocDownloading - P01 Alpha [BV1Q541167Qg].mp4")
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_no_overwrite_blocks_reordered_sibling_clobbering_protected_candidate_while_force_overwrites()
+     {
+        // Remote reorders missing P2 (`cid=1002`) to `page: 1, part: ""` so P2's rendered target
+        // path collides directly with ambiguous P1's existing candidate file on disk!
+        let mut views = HashMap::new();
+        views.insert(
+            170_001,
+            r#"{
+                "code": 0,
+                "data": {
+                    "aid": 170001,
+                    "bvid": "BV17x411w7KC",
+                    "title": "Reorder",
+                    "owner": { "mid": 99, "name": "Up" },
+                    "pages": [
+                        { "cid": 1002, "page": 1, "part": "", "duration": 10 },
+                        { "cid": 1001, "page": 2, "part": "", "duration": 10 }
+                    ]
+                }
+            }"#
+            .to_owned(),
+        );
+        let (addr, _req_cids, server_handle) = start_custom_view_pull_server(views).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let dup_dir = out_dir.join("dup");
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+        seed_active_account_set_and_up(&db).await;
+
+        db.upsert_medias([media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "Reorder".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+        db.upsert_owner_media_ups([media_up::Model {
+            id: 170_001,
+            up_id: 99,
+            from_up_feed: false,
+            is_owner: true,
+        }])
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "".to_owned(),
+            "old/p1.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1002,
+            2,
+            "".to_owned(),
+            "old/p2.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let p1_cand = out_dir.join("Up - Reorder - P01 [BV17x411w7KC].mp4");
+        let p1_dup = dup_dir.join("Up - Reorder - P01 [BV17x411w7KC].mp4");
+        std::fs::write(&p1_cand, b"DO_NOT_CLOBBER_P1_CANDIDATE").unwrap();
+        std::fs::write(&p1_dup, b"DO_NOT_CLOBBER_P1_DUPLICATE").unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            mock_client_config(addr),
+        );
+
+        // 1. Non-force `pull --recheck`: refuses to overwrite `p1_cand`, preserving its exact bytes!
+        let err = pull(
+            &ctx,
+            PullOptions {
+                recheck: true,
+                output_dir: Some(out_dir.clone()),
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ExitKind::PartialFailure);
+        assert_eq!(
+            std::fs::read(&p1_cand).unwrap(),
+            b"DO_NOT_CLOBBER_P1_CANDIDATE",
+            "reordered P2 MUST NOT clobber protected P1 candidate without --force"
+        );
+
+        // 2. `--force` explicitly overwrites cleanly!
+        pull(
+            &ctx,
+            PullOptions {
+                force: true,
+                retry_failed: true,
+                output_dir: Some(out_dir.clone()),
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            std::fs::read(&p1_cand).unwrap(),
+            b"DO_NOT_CLOBBER_P1_CANDIDATE",
+            "--force should overwrite existing file cleanly"
+        );
+        assert!(
+            out_dir
+                .join("Up - Reorder - P02 [BV17x411w7KC].mp4")
+                .is_file()
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_dry_run_does_not_fall_back_to_protected_first_page() {
+        let (tmp, ctx) = make_ctx().await;
+        let out_dir = tmp.path().join("out");
+        let dup_dir = out_dir.join("dup");
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        seed_active_account_set_and_up(&ctx.db).await;
+
+        ctx.db
+            .upsert_medias([media::Model {
+                id: 170_001,
+                bv_id: "BV17x411w7KC".to_owned(),
+                title: "OnlyProtected".to_owned(),
+                r#type: MediaType::Video.to_string(),
+                state: MediaState::Pending.to_string(),
+                retry_count: 0,
+                last_error: None,
+                updated_at: None,
+            }])
+            .await
+            .unwrap();
+        ctx.db
+            .upsert_media_sets([media_set::Model {
+                id: 170_001,
+                set_id: 10,
+            }])
+            .await
+            .unwrap();
+        ctx.db
+            .mark_page_completed(
+                170_001,
+                1001,
+                1,
+                "One".to_owned(),
+                "old/p1.mp4".to_owned(),
+                Some(9999),
+                None,
+            )
+            .await
+            .unwrap();
+
+        std::fs::write(
+            out_dir.join("Up - OnlyProtected [BV17x411w7KC].mp4"),
+            b"cand1",
+        )
+        .unwrap();
+        std::fs::write(
+            dup_dir.join("Up - OnlyProtected [BV17x411w7KC].mp4"),
+            b"cand2",
+        )
+        .unwrap();
+
+        let report = reconcile_completed_medias_with_options(
+            &ctx.db,
+            ctx.muxer.as_ref(),
+            &out_dir,
+            true,
+            None,
+            ReconcileOptions {
+                include_partial_media_pages: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.ambiguous_pages.len(), 1);
+
+        let (count, lines) = build_pull_dry_run_lines(
+            &ctx,
+            &PullOptions {
+                dry_run: true,
+                output_dir: Some(out_dir.clone()),
+                ..Default::default()
+            },
+            &[],
+            &out_dir,
+            false,
+            AudioFormat::Copy,
+            FilenameStyle::Readable,
+            Some(&report),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            lines.is_empty(),
+            "dry-run must NOT fall back to printing protected pages[0]: {lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_recheck_limit_then_plain_pull_preserves_deferred_ambiguous_page() {
+        let mut views = HashMap::new();
+        views.insert(
+            170_001,
+            r#"{
+                "code": 0,
+                "data": {
+                    "aid": 170001,
+                    "bvid": "BV17x411w7KC",
+                    "title": "FirstVideo",
+                    "owner": { "mid": 99, "name": "Up" },
+                    "pages": [{ "cid": 1001, "page": 1, "part": "One", "duration": 10 }]
+                }
+            }"#
+            .to_owned(),
+        );
+        views.insert(
+            455_017_605,
+            r#"{
+                "code": 0,
+                "data": {
+                    "aid": 455017605,
+                    "bvid": "BV1Q541167Qg",
+                    "title": "DeferredSecond",
+                    "owner": { "mid": 99, "name": "Up" },
+                    "pages": [
+                        { "cid": 2001, "page": 1, "part": "Alpha", "duration": 10 },
+                        { "cid": 2002, "page": 2, "part": "Beta", "duration": 10 }
+                    ]
+                }
+            }"#
+            .to_owned(),
+        );
+        let (addr, req_cids, server_handle) = start_custom_view_pull_server(views).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        let dup_dir = out_dir.join("dup");
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+        seed_active_account_set_and_up(&db).await;
+
+        db.upsert_medias([
+            media::Model {
+                id: 170_001,
+                bv_id: "BV17x411w7KC".to_owned(),
+                title: "FirstVideo".to_owned(),
+                r#type: MediaType::Video.to_string(),
+                state: MediaState::Completed.to_string(),
+                retry_count: 0,
+                last_error: None,
+                updated_at: None,
+            },
+            media::Model {
+                id: 455_017_605,
+                bv_id: "BV1Q541167Qg".to_owned(),
+                title: "DeferredSecond".to_owned(),
+                r#type: MediaType::Video.to_string(),
+                state: MediaState::Completed.to_string(),
+                retry_count: 0,
+                last_error: None,
+                updated_at: None,
+            },
+        ])
+        .await
+        .unwrap();
+        db.upsert_media_sets([
+            media_set::Model {
+                id: 170_001,
+                set_id: 10,
+            },
+            media_set::Model {
+                id: 455_017_605,
+                set_id: 10,
+            },
+        ])
+        .await
+        .unwrap();
+        db.upsert_owner_media_ups([
+            media_up::Model {
+                id: 170_001,
+                up_id: 99,
+                from_up_feed: false,
+                is_owner: true,
+            },
+            media_up::Model {
+                id: 455_017_605,
+                up_id: 99,
+                from_up_feed: false,
+                is_owner: true,
+            },
+        ])
+        .await
+        .unwrap();
+
+        // Media 170001: genuinely missing P1.
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "One".to_owned(),
+            "old/first.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+        // Media 455017605: ambiguous P1 + missing P2.
+        db.mark_page_completed(
+            455_017_605,
+            2001,
+            1,
+            "Alpha".to_owned(),
+            "old/second_p1.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            455_017_605,
+            2002,
+            2,
+            "Beta".to_owned(),
+            "old/second_p2.mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let amb_p1 = out_dir.join("Up - DeferredSecond - P01 Alpha [BV1Q541167Qg].mp4");
+        let amb_p1_dup = dup_dir.join("Up - DeferredSecond - P01 Alpha [BV1Q541167Qg].mp4");
+        std::fs::write(&amb_p1, b"KEEP_DEFERRED_P1").unwrap();
+        std::fs::write(&amb_p1_dup, b"DUP_DEFERRED_P1!").unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            mock_client_config(addr),
+        );
+
+        // Invocation 1: `fav pull --recheck --limit 1` reconciles both, downloads 170001, and
+        // leaves 455017605 `Pending` for a subsequent invocation.
+        pull(
+            &ctx,
+            PullOptions {
+                recheck: true,
+                limit: Some(1),
+                output_dir: Some(out_dir.clone()),
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*req_cids.lock().unwrap(), vec![1001]);
+        assert_eq!(
+            ctx.db.get_media(455_017_605).await.unwrap().state,
+            MediaState::Pending.as_str()
+        );
+
+        // Invocation 2: plain `fav pull` (NO `--recheck`) MUST still protect 455017605's ambiguous
+        // P1 and ONLY download missing P2 (cid=2002)!
+        req_cids.lock().unwrap().clear();
+        pull(
+            &ctx,
+            PullOptions {
+                recheck: false,
+                output_dir: Some(out_dir.clone()),
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*req_cids.lock().unwrap(), vec![2002]);
+        assert_eq!(std::fs::read(&amb_p1).unwrap(), b"KEEP_DEFERRED_P1");
+        assert!(
+            out_dir
+                .join("Up - DeferredSecond - P02 Beta [BV1Q541167Qg].mp4")
+                .is_file()
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pull_no_overwrite_replaces_zero_byte_file_but_refuses_symlink_to_zero_byte_file() {
+        let mut views = HashMap::new();
+        views.insert(
+            170_001,
+            r#"{
+                "code": 0,
+                "data": {
+                    "aid": 170001,
+                    "bvid": "BV17x411w7KC",
+                    "title": "EmptyTest",
+                    "owner": { "mid": 99, "name": "Up" },
+                    "pages": [{ "cid": 1001, "page": 1, "part": "One", "duration": 10 }]
+                }
+            }"#
+            .to_owned(),
+        );
+        let (addr, _req_cids, server_handle) = start_custom_view_pull_server(views).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let ws = Workspace::new(tmp.path().join("ws"));
+        ws.ensure_dirs().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+        seed_active_account_set_and_up(&db).await;
+
+        db.upsert_medias([media::Model {
+            id: 170_001,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "EmptyTest".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+        db.upsert_owner_media_ups([media_up::Model {
+            id: 170_001,
+            up_id: 99,
+            from_up_feed: false,
+            is_owner: true,
+        }])
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "One".to_owned(),
+            "Up - EmptyTest [BV17x411w7KC].mp4".to_owned(),
+            Some(9999),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Pre-create a 0-byte file at the exact rendered output path: reconcile treats 0-byte as
+        // missing -> resets to Pending -> non-force `pull --recheck` MUST replace it cleanly!
+        let target_path = out_dir.join("Up - EmptyTest [BV17x411w7KC].mp4");
+        std::fs::write(&target_path, b"").unwrap();
+
+        let ctx = AppContext::for_test(
+            ws,
+            Config::default(),
+            db,
+            Arc::new(MockMuxer::succeeding()),
+            mock_client_config(addr),
+        );
+
+        pull(
+            &ctx,
+            PullOptions {
+                recheck: true,
+                output_dir: Some(out_dir.clone()),
+                filename_style: Some(FilenameStyle::Readable),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("non-force pull --recheck must replace a 0-byte regular file cleanly");
+        assert!(
+            std::fs::metadata(&target_path).unwrap().len() > 0,
+            "0-byte file should be replaced with downloaded content"
+        );
+
+        // Symlink pointing to a 0-byte file MUST still be refused without `--force`!
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&target_path).unwrap();
+            let zero_backing = tmp.path().join("backing_zero.mp4");
+            std::fs::write(&zero_backing, b"").unwrap();
+            std::os::unix::fs::symlink(&zero_backing, &target_path).unwrap();
+            ctx.db
+                .set_media_state(170_001, MediaState::Pending)
+                .await
+                .unwrap();
+            ctx.db.reset_pages_for_media(170_001).await.unwrap();
+
+            let err = pull(
+                &ctx,
+                PullOptions {
+                    output_dir: Some(out_dir.clone()),
+                    filename_style: Some(FilenameStyle::Readable),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), ExitKind::PartialFailure);
+            assert!(
+                std::fs::symlink_metadata(&target_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink must remain untouched"
+            );
+            assert_eq!(std::fs::read(&zero_backing).unwrap(), b"");
+        }
 
         server_handle.abort();
     }

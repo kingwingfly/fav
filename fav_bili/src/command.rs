@@ -1511,147 +1511,122 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
              complete -c {bin_name} -l account -r -f -a '(__fish_{fn_ident}_complete accounts)'\n\
              complete -c {bin_name} -l media -r -f -a '(__fish_{fn_ident}_complete medias)'\n"
         ),
-        CompletionShell::Bash => format!(
-            "\n# Dynamic workspace DB completions via `{bin_name} __complete`\n\
-             _{fn_ident}_dynamic_candidates() {{\n\
-                 local kind=\"$1\" cur=\"$2\"\n\
-                 shift 2\n\
-                 COMPREPLY=( $(compgen -W \"$({bin_name} \"$@\" __complete \"$kind\" \"$cur\" 2>/dev/null | cut -f1)\" -- \"$cur\") )\n\
-             }}\n\
-             \n\
-             _{fn_ident}_call_static() {{\n\
-                 local -a orig_words=(\"${{COMP_WORDS[@]}}\")\n\
-                 local sub_idx=1 w\n\
-                 while [[ $sub_idx -lt $COMP_CWORD ]]; do\n\
-                     w=\"${{COMP_WORDS[$sub_idx]}}\"\n\
-                     case \"$w\" in\n\
-                         -C|--dir|--color)\n\
-                             ((sub_idx += 2))\n\
-                             continue\n\
-                             ;;\n\
-                         -*)\n\
-                             ((sub_idx += 1))\n\
-                             continue\n\
-                             ;;\n\
-                         *)\n\
-                             if [[ \"$w\" == \"mv\" || \"$w\" == \"migrate\" ]]; then\n\
-                                 COMP_WORDS[$sub_idx]=\"rename\"\n\
-                             fi\n\
-                             break\n\
-                             ;;\n\
-                     esac\n\
-                 done\n\
-                 _{fn_ident} \"$@\"\n\
-                 local rc=$?\n\
-                 COMP_WORDS=(\"${{orig_words[@]}}\")\n\
-                 return $rc\n\
-             }}\n\
-             \n\
-             _{fn_ident}_with_dynamic() {{\n\
-                 local cur prev\n\
-                 cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
-                 prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
-                 if [[ \"${{cur}}\" == -* ]]; then\n\
-                     _{fn_ident}_call_static \"$@\"\n\
-                     return $?\n\
-                 fi\n\
-                 local -a dir_args=()\n\
-                 local k=1 kw\n\
-                 while [[ $k -lt ${{#COMP_WORDS[@]}} ]]; do\n\
-                     kw=\"${{COMP_WORDS[$k]}}\"\n\
-                     if [[ $k -ne $COMP_CWORD ]]; then\n\
-                         case \"$kw\" in\n\
-                             -C|--dir)\n\
-                                 if (( k + 1 < ${{#COMP_WORDS[@]}} )) && [[ $((k + 1)) -ne $COMP_CWORD ]]; then\n\
-                                     dir_args=(-C \"${{COMP_WORDS[$((k + 1))]}}\")\n\
-                                 fi\n\
-                                 ((k += 2))\n\
-                                 continue\n\
-                                 ;;\n\
-                             --dir=*)\n\
-                                 dir_args=(-C \"${{kw#--dir=}}\")\n\
-                                 ;;\n\
-                         esac\n\
-                     fi\n\
-                     ((k += 1))\n\
-                 done\n\
-                 case \"${{prev}}\" in\n\
-                     --set)\n\
-                         _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     --up)\n\
-                         _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     --account)\n\
-                         _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     --media)\n\
-                         _{fn_ident}_dynamic_candidates medias \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     {VALUE_TAKING_FLAGS_SH})\n\
+        CompletionShell::Bash => {
+            let alias_wrapper = bash_alias_wrapper_fn(bin_name);
+            format!(
+                "\n# Dynamic workspace DB completions via `{bin_name} __complete`\n\
+                 _{fn_ident}_dynamic_candidates() {{\n\
+                     local kind=\"$1\" cur=\"$2\"\n\
+                     shift 2\n\
+                     COMPREPLY=( $(compgen -W \"$({bin_name} \"$@\" __complete \"$kind\" \"$cur\" 2>/dev/null | cut -f1)\" -- \"$cur\") )\n\
+                 }}\n\
+                 {alias_wrapper}\n\
+                 _{fn_ident}_with_dynamic() {{\n\
+                     local cur prev\n\
+                     cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+                     prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
+                     if [[ \"${{cur}}\" == -* ]]; then\n\
                          _{fn_ident}_call_static \"$@\"\n\
                          return $?\n\
-                         ;;\n\
-                 esac\n\
-                 local sub1=\"\" sub2=\"\" i=1 w\n\
-                 while [[ $i -lt $COMP_CWORD ]]; do\n\
-                     w=\"${{COMP_WORDS[$i]}}\"\n\
-                     case \"$w\" in\n\
-                         {VALUE_TAKING_FLAGS_SH})\n\
-                             ((i += 2))\n\
-                             continue\n\
+                     fi\n\
+                     local -a dir_args=()\n\
+                     local k=1 kw\n\
+                     while [[ $k -lt ${{#COMP_WORDS[@]}} ]]; do\n\
+                         kw=\"${{COMP_WORDS[$k]}}\"\n\
+                         if [[ $k -ne $COMP_CWORD ]]; then\n\
+                             case \"$kw\" in\n\
+                                 -C|--dir)\n\
+                                     if (( k + 1 < ${{#COMP_WORDS[@]}} )) && [[ $((k + 1)) -ne $COMP_CWORD ]]; then\n\
+                                         dir_args=(-C \"${{COMP_WORDS[$((k + 1))]}}\")\n\
+                                     fi\n\
+                                     ((k += 2))\n\
+                                     continue\n\
+                                     ;;\n\
+                                 --dir=*)\n\
+                                     dir_args=(-C \"${{kw#--dir=}}\")\n\
+                                     ;;\n\
+                             esac\n\
+                         fi\n\
+                         ((k += 1))\n\
+                     done\n\
+                     case \"${{prev}}\" in\n\
+                         --set)\n\
+                             _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
                              ;;\n\
-                         -*)\n\
-                             ((i += 1))\n\
-                             continue\n\
+                         --up)\n\
+                             _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         --account)\n\
+                             _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         --media)\n\
+                             _{fn_ident}_dynamic_candidates medias \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         {VALUE_TAKING_FLAGS_SH})\n\
+                             _{fn_ident}_call_static \"$@\"\n\
+                             return $?\n\
                              ;;\n\
                      esac\n\
-                     if [[ -z \"$sub1\" ]]; then\n\
-                         sub1=\"$w\"\n\
-                     elif [[ -z \"$sub2\" ]]; then\n\
-                         sub2=\"$w\"\n\
-                     fi\n\
-                     ((i += 1))\n\
-                 done\n\
-                 case \"${{sub1}}:${{sub2}}\" in\n\
-                     activate:set|activate:s|activate:list|activate:collection|activate:l|activate:c|\\\n\
-                     active:set|active:s|active:list|active:collection|active:l|active:c|\\\n\
-                     a:set|a:s|a:list|a:collection|a:l|a:c|\\\n\
-                     deactivate:set|deactivate:s|deactivate:list|deactivate:collection|deactivate:l|deactivate:c|\\\n\
-                     deactive:set|deactive:s|deactive:list|deactive:collection|deactive:l|deactive:c|\\\n\
-                     d:set|d:s|d:list|d:collection|d:l|d:c)\n\
-                         _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     activate:up|activate:upper|activate:u|active:up|active:upper|active:u|a:up|a:upper|a:u|\\\n\
-                     deactivate:up|deactivate:upper|deactivate:u|deactive:up|deactive:upper|deactive:u|d:up|d:upper|d:u)\n\
-                         _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     activate:account|activate:a|active:account|active:a|a:account|a:a|\\\n\
-                     deactivate:account|deactivate:a|deactive:account|deactive:a|d:account|d:a|\\\n\
-                     auth:logout|auth:check)\n\
-                         _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     pull:*|p:*|like:*|rename:*|mv:*|migrate:*|media:reset|media:skip)\n\
-                         _{fn_ident}_dynamic_candidates medias \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                 esac\n\
-                 _{fn_ident}_call_static \"$@\"\n\
-             }}\n\
-             \n\
-             if [[ \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]}}\" -ge 4 || \"${{BASH_VERSINFO[0]}}\" -gt 4 ]]; then\n\
-                 complete -F _{fn_ident}_with_dynamic -o nosort -o bashdefault -o default {bin_name}\n\
-             else\n\
-                 complete -F _{fn_ident}_with_dynamic -o bashdefault -o default {bin_name}\n\
-             fi\n"
-        ),
+                     local sub1=\"\" sub2=\"\" i=1 w\n\
+                     while [[ $i -lt $COMP_CWORD ]]; do\n\
+                         w=\"${{COMP_WORDS[$i]}}\"\n\
+                         case \"$w\" in\n\
+                             {VALUE_TAKING_FLAGS_SH})\n\
+                                 ((i += 2))\n\
+                                 continue\n\
+                                 ;;\n\
+                             -*)\n\
+                                 ((i += 1))\n\
+                                 continue\n\
+                                 ;;\n\
+                         esac\n\
+                         if [[ -z \"$sub1\" ]]; then\n\
+                             sub1=\"$w\"\n\
+                         elif [[ -z \"$sub2\" ]]; then\n\
+                             sub2=\"$w\"\n\
+                         fi\n\
+                         ((i += 1))\n\
+                     done\n\
+                     case \"${{sub1}}:${{sub2}}\" in\n\
+                         activate:set|activate:s|activate:list|activate:collection|activate:l|activate:c|\\\n\
+                         active:set|active:s|active:list|active:collection|active:l|active:c|\\\n\
+                         a:set|a:s|a:list|a:collection|a:l|a:c|\\\n\
+                         deactivate:set|deactivate:s|deactivate:list|deactivate:collection|deactivate:l|deactivate:c|\\\n\
+                         deactive:set|deactive:s|deactive:list|deactive:collection|deactive:l|deactive:c|\\\n\
+                         d:set|d:s|d:list|d:collection|d:l|d:c)\n\
+                             _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         activate:up|activate:upper|activate:u|active:up|active:upper|active:u|a:up|a:upper|a:u|\\\n\
+                         deactivate:up|deactivate:upper|deactivate:u|deactive:up|deactive:upper|deactive:u|d:up|d:upper|d:u)\n\
+                             _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         activate:account|activate:a|active:account|active:a|a:account|a:a|\\\n\
+                         deactivate:account|deactivate:a|deactive:account|deactive:a|d:account|d:a|\\\n\
+                         auth:logout|auth:check)\n\
+                             _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         pull:*|p:*|like:*|rename:*|mv:*|migrate:*|media:reset|media:skip)\n\
+                             _{fn_ident}_dynamic_candidates medias \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                     esac\n\
+                     _{fn_ident}_call_static \"$@\"\n\
+                 }}\n\
+                 \n\
+                 if [[ \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]}}\" -ge 4 || \"${{BASH_VERSINFO[0]}}\" -gt 4 ]]; then\n\
+                     complete -F _{fn_ident}_with_dynamic -o nosort -o bashdefault -o default {bin_name}\n\
+                 else\n\
+                     complete -F _{fn_ident}_with_dynamic -o bashdefault -o default {bin_name}\n\
+                 fi\n"
+            )
+        }
         CompletionShell::Zsh => format!(
             "\n# Dynamic workspace DB completions via `{bin_name} __complete`\n\
              _{fn_ident}_complete_db() {{\n\
@@ -2097,6 +2072,56 @@ fn emit_nushell_rename_alias_externs(script: &str, bin_name: &str) -> String {
     out
 }
 
+/// Lightweight Bash alias-normalization wrapper (`mv`/`migrate` -> `rename`) used by BOTH
+/// static and dynamic Bash completions so Clap's static `_<bin>` handler resolves rename flags
+/// and value completions under hidden aliases (F35, P2-19).
+fn bash_alias_wrapper_fn(bin_name: &str) -> String {
+    let fn_ident = sanitize_shell_fn_ident(bin_name);
+    format!(
+        "\n# Normalize hidden `rename` aliases (`mv`/`migrate`) for Bash completions\n\
+         _{fn_ident}_call_static() {{\n\
+             local -a orig_words=(\"${{COMP_WORDS[@]}}\")\n\
+             local sub_idx=1 w\n\
+             while [[ $sub_idx -lt $COMP_CWORD ]]; do\n\
+                 w=\"${{COMP_WORDS[$sub_idx]}}\"\n\
+                 case \"$w\" in\n\
+                     -C|--dir|--color)\n\
+                         ((sub_idx += 2))\n\
+                         continue\n\
+                         ;;\n\
+                     -*)\n\
+                         ((sub_idx += 1))\n\
+                         continue\n\
+                         ;;\n\
+                     *)\n\
+                         if [[ \"$w\" == \"mv\" || \"$w\" == \"migrate\" ]]; then\n\
+                             COMP_WORDS[$sub_idx]=\"rename\"\n\
+                         fi\n\
+                         break\n\
+                         ;;\n\
+                 esac\n\
+             done\n\
+             _{fn_ident} \"$@\"\n\
+             local rc=$?\n\
+             COMP_WORDS=(\"${{orig_words[@]}}\")\n\
+             return $rc\n\
+         }}\n"
+    )
+}
+
+fn bash_static_alias_snippet(bin_name: &str) -> String {
+    let fn_ident = sanitize_shell_fn_ident(bin_name);
+    format!(
+        "{}\n\
+         if [[ \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]}}\" -ge 4 || \"${{BASH_VERSINFO[0]}}\" -gt 4 ]]; then\n\
+             complete -F _{fn_ident}_call_static -o nosort -o bashdefault -o default {bin_name}\n\
+         else\n\
+             complete -F _{fn_ident}_call_static -o bashdefault -o default {bin_name}\n\
+         fi\n",
+        bash_alias_wrapper_fn(bin_name)
+    )
+}
+
 pub fn generate_completion_script(
     cmd: &mut Command,
     shell: CompletionShell,
@@ -2120,7 +2145,11 @@ pub fn generate_completion_script(
     if shell == CompletionShell::Nushell {
         script = emit_nushell_rename_alias_externs(&script, bin_name);
     }
-    if !static_only {
+    if static_only {
+        if shell == CompletionShell::Bash {
+            script.push_str(&bash_static_alias_snippet(bin_name));
+        }
+    } else {
         match shell {
             CompletionShell::Zsh => {
                 let fn_ident = sanitize_shell_fn_ident(bin_name);
@@ -3622,88 +3651,116 @@ mod tests {
             }
         }
 
-        // 2. Bash dynamic completion: actually execute `bash` on the generated completion script
-        //    and verify `mv`/`migrate` normalize to `rename` for flags AND `--to`/`--subdirs` values!
-        let bash_script = generate_completion_script(&mut cmd, CompletionShell::Bash, "fav", false);
-        assert!(bash_script.contains("_fav_call_static()"));
-
-        #[cfg(unix)]
-        {
-            let run_bash_comp = |words: &[&str], cword: usize| -> (Vec<String>, Vec<String>) {
-                let mut words_decl = String::new();
-                for w in words {
-                    words_decl.push('\'');
-                    words_decl.push_str(&w.replace('\'', "'\\''"));
-                    words_decl.push_str("' ");
-                }
-                let harness = format!(
-                    "{bash_script}\n\
-                     COMP_WORDS=({words_decl})\n\
-                     COMP_CWORD={cword}\n\
-                     COMPREPLY=()\n\
-                     _fav_with_dynamic fav \"${{COMP_WORDS[$COMP_CWORD]}}\" \"${{COMP_WORDS[$((COMP_CWORD-1))]}}\"\n\
-                     printf 'REPLY:%s\\n' \"${{COMPREPLY[@]}}\"\n\
-                     printf 'WORDS:%s\\n' \"${{COMP_WORDS[@]}}\"\n"
-                );
-                let out = std::process::Command::new("bash")
-                    .arg("-c")
-                    .arg(harness)
-                    .output()
-                    .expect("run bash completion harness");
-                assert!(
-                    out.status.success(),
-                    "bash completion harness failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let mut replies = Vec::new();
-                let mut restored_words = Vec::new();
-                for line in stdout.lines() {
-                    if let Some(r) = line.strip_prefix("REPLY:")
-                        && !r.is_empty()
-                    {
-                        replies.push(r.to_owned());
-                    } else if let Some(w) = line.strip_prefix("WORDS:") {
-                        restored_words.push(w.to_owned());
-                    }
-                }
-                (replies, restored_words)
-            };
-
-            let (ren_to, _) = run_bash_comp(&["fav", "rename", "--to", "r"], 3);
+        // 2. Bash completions (BOTH dynamic AND `--static`, P2-19): actually execute `bash` on
+        //    each generated script and verify `mv`/`migrate` normalize to `rename` for flags AND
+        //    `--to`/`--subdirs` values, restoring `COMP_WORDS` cleanly!
+        for static_only in [false, true] {
+            let bash_script =
+                generate_completion_script(&mut cmd, CompletionShell::Bash, "fav", static_only);
             assert!(
-                ren_to.iter().any(|r| r == "readable"),
-                "expected readable for `fav rename --to r`, got {ren_to:?}"
+                bash_script.contains("_fav_call_static()"),
+                "missing _fav_call_static wrapper (static_only={static_only})"
             );
+            if static_only {
+                assert!(
+                    !bash_script.contains("_fav_with_dynamic")
+                        && !bash_script.contains("_fav_dynamic_candidates"),
+                    "static Bash script must not emit dynamic completion wrapper"
+                );
+                assert!(
+                    bash_script.contains("complete -F _fav_call_static"),
+                    "static Bash script must bind _fav_call_static"
+                );
+            } else {
+                assert!(
+                    bash_script.contains("complete -F _fav_with_dynamic"),
+                    "dynamic Bash script must bind _fav_with_dynamic"
+                );
+            }
 
-            for alias in ["mv", "migrate"] {
-                let (to_replies, words_after) = run_bash_comp(&["fav", alias, "--to", "r"], 3);
+            #[cfg(unix)]
+            {
+                let entry_fn = if static_only {
+                    "_fav_call_static"
+                } else {
+                    "_fav_with_dynamic"
+                };
+                let run_bash_comp = |words: &[&str], cword: usize| -> (Vec<String>, Vec<String>) {
+                    let mut words_decl = String::new();
+                    for w in words {
+                        words_decl.push('\'');
+                        words_decl.push_str(&w.replace('\'', "'\\''"));
+                        words_decl.push_str("' ");
+                    }
+                    let harness = format!(
+                        "{bash_script}\n\
+                         COMP_WORDS=({words_decl})\n\
+                         COMP_CWORD={cword}\n\
+                         COMPREPLY=()\n\
+                         {entry_fn} fav \"${{COMP_WORDS[$COMP_CWORD]}}\" \"${{COMP_WORDS[$((COMP_CWORD-1))]}}\"\n\
+                         printf 'REPLY:%s\\n' \"${{COMPREPLY[@]}}\"\n\
+                         printf 'WORDS:%s\\n' \"${{COMP_WORDS[@]}}\"\n"
+                    );
+                    let out = std::process::Command::new("bash")
+                        .arg("-c")
+                        .arg(harness)
+                        .output()
+                        .expect("run bash completion harness");
+                    assert!(
+                        out.status.success(),
+                        "bash completion harness failed (static_only={static_only}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let mut replies = Vec::new();
+                    let mut restored_words = Vec::new();
+                    for line in stdout.lines() {
+                        if let Some(r) = line.strip_prefix("REPLY:")
+                            && !r.is_empty()
+                        {
+                            replies.push(r.to_owned());
+                        } else if let Some(w) = line.strip_prefix("WORDS:") {
+                            restored_words.push(w.to_owned());
+                        }
+                    }
+                    (replies, restored_words)
+                };
+
+                let (ren_to, _) = run_bash_comp(&["fav", "rename", "--to", "r"], 3);
                 assert!(
-                    to_replies.iter().any(|r| r == "readable"),
-                    "expected readable for `fav {alias} --to r`, got {to_replies:?}"
-                );
-                assert!(
-                    !to_replies.iter().any(|r| r == "rename"),
-                    "must NOT return top-level subcommand `rename` for `fav {alias} --to r`, got {to_replies:?}"
-                );
-                assert_eq!(
-                    words_after,
-                    vec!["fav", alias, "--to", "r"],
-                    "COMP_WORDS must be restored after static delegation"
+                    ren_to.iter().any(|r| r == "readable"),
+                    "expected readable for `fav rename --to r` (static_only={static_only}), got {ren_to:?}"
                 );
 
-                let (flag_replies, _) = run_bash_comp(&["fav", alias, "--on-c"], 2);
-                assert!(
-                    flag_replies.iter().any(|r| r == "--on-conflict"),
-                    "expected --on-conflict for `fav {alias} --on-c`, got {flag_replies:?}"
-                );
+                for alias in ["mv", "migrate"] {
+                    let (to_replies, words_after) = run_bash_comp(&["fav", alias, "--to", "r"], 3);
+                    assert!(
+                        to_replies.iter().any(|r| r == "readable"),
+                        "expected readable for `fav {alias} --to r` (static_only={static_only}), got {to_replies:?}"
+                    );
+                    assert!(
+                        !to_replies.iter().any(|r| r == "rename"),
+                        "must NOT return top-level subcommand `rename` for `fav {alias} --to r` (static_only={static_only}), got {to_replies:?}"
+                    );
+                    assert_eq!(
+                        words_after,
+                        vec!["fav", alias, "--to", "r"],
+                        "COMP_WORDS must be restored after static delegation (static_only={static_only})"
+                    );
 
-                let (dir_prefixed, _) =
-                    run_bash_comp(&["fav", "-C", "/tmp/ws", alias, "--subdirs", "f"], 5);
-                assert!(
-                    dir_prefixed.iter().any(|r| r == "flatten"),
-                    "expected flatten for `fav -C /tmp/ws {alias} --subdirs f`, got {dir_prefixed:?}"
-                );
+                    let (flag_replies, _) = run_bash_comp(&["fav", alias, "--on-c"], 2);
+                    assert!(
+                        flag_replies.iter().any(|r| r == "--on-conflict"),
+                        "expected --on-conflict for `fav {alias} --on-c` (static_only={static_only}), got {flag_replies:?}"
+                    );
+
+                    let (dir_prefixed, _) =
+                        run_bash_comp(&["fav", "-C", "/tmp/ws", alias, "--subdirs", "f"], 5);
+                    assert!(
+                        dir_prefixed.iter().any(|r| r == "flatten"),
+                        "expected flatten for `fav -C /tmp/ws {alias} --subdirs f` (static_only={static_only}), got {dir_prefixed:?}"
+                    );
+                }
             }
         }
     }

@@ -5526,3 +5526,254 @@ async fn rename_fetch_missing_meta_disambiguates_ambiguous_legacy_files_via_cid_
     assert_eq!(pages[0].cid, 5001);
     assert_eq!(pages[1].cid, 5002);
 }
+
+#[tokio::test]
+async fn rename_legacy_backfill_updates_title_bvid_idempotently_reports_missing_siblings_and_recovers_staged_p2()
+ {
+    use fav_bili::{
+        action::rename::{RenameItemStatus, rename},
+        downloader::format_comment_tag,
+        error::ExitKind,
+    };
+
+    let mut state = MockState::default();
+    state
+        .accounts_by_sessdata
+        .insert("sess_ok".to_owned(), MockAccount::active(1001, "Alice"));
+
+    // Media 170001 (P2-14 + P2-17): stale DB title `"StaleOldTitle"` & placeholder `"av170001"`,
+    // remote returns `"FreshNewTitle"` & `"BV17x411w7KC"` with 2 pages (P1 on disk, P2 missing).
+    state.views.insert(
+        170_001,
+        MockViewResponse::Ok {
+            aid: 170_001,
+            bvid: "BV17x411w7KC".to_owned(),
+            title: "FreshNewTitle".to_owned(),
+            owner: MockUp {
+                mid: 700,
+                name: "Creator".to_owned(),
+            },
+            pages: vec![
+                MockPage {
+                    cid: 5001,
+                    page: 1,
+                    part: "Intro".to_owned(),
+                },
+                MockPage {
+                    cid: 5002,
+                    page: 2,
+                    part: "MissingPart".to_owned(),
+                },
+            ],
+        },
+    );
+
+    // Media 455017605 (P2-6 end-to-end): P1 on disk by filename + P2 crash-staged `.fav-ren-*.mp4`.
+    state.views.insert(
+        455_017_605,
+        MockViewResponse::Ok {
+            aid: 455_017_605,
+            bvid: "BV1Q541167Qg".to_owned(),
+            title: "MixedStaged".to_owned(),
+            owner: MockUp {
+                mid: 700,
+                name: "Creator".to_owned(),
+            },
+            pages: vec![
+                MockPage {
+                    cid: 6001,
+                    page: 1,
+                    part: "One".to_owned(),
+                },
+                MockPage {
+                    cid: 6002,
+                    page: 2,
+                    part: "Two".to_owned(),
+                },
+            ],
+        },
+    );
+
+    let server = MockBiliServer::start(state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Workspace::new(tmp.path().join("ws"));
+    ws.ensure_dirs().unwrap();
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_account(account::Model {
+        account_id: 1001,
+        name: "Alice".to_owned(),
+        cookies: "SESSDATA=sess_ok; bili_jct=csrf".to_owned(),
+        state: AccountState::Active.to_string(),
+        refresh_token: None,
+    })
+    .await
+    .unwrap();
+    db.upsert_sets([set::Model {
+        set_id: 10,
+        name: "Main".to_owned(),
+        count: 2,
+        state: SetState::Active.to_string(),
+        kind: SetKind::Created.to_string(),
+        owner_mid: Some(1001),
+        sync_complete: true,
+        resume_page: None,
+    }])
+    .await
+    .unwrap();
+    db.upsert_set_accounts([set_account::Model {
+        set_id: 10,
+        account_id: 1001,
+    }])
+    .await
+    .unwrap();
+    db.upsert_medias([
+        media::Model {
+            id: 170_001,
+            bv_id: "av170001".to_owned(),
+            title: "StaleOldTitle".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        },
+        media::Model {
+            id: 455_017_605,
+            bv_id: "BV1Q541167Qg".to_owned(),
+            title: "MixedStaged".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_media_sets([
+        media_set::Model {
+            id: 170_001,
+            set_id: 10,
+        },
+        media_set::Model {
+            id: 455_017_605,
+            set_id: 10,
+        },
+    ])
+    .await
+    .unwrap();
+
+    // Disk files:
+    std::fs::write(out_dir.join("170001-StaleOldTitle(1)-Intro.mp4"), b"p1").unwrap();
+    std::fs::write(out_dir.join("455017605-MixedStaged(1)-One.mp4"), b"m1").unwrap();
+    let staged_p2 = out_dir.join(".fav-ren-777-0.mp4");
+    std::fs::write(
+        &staged_p2,
+        format!("mock-mp4\n{}\n", format_comment_tag(455_017_605, 6002)).as_bytes(),
+    )
+    .unwrap();
+
+    let ctx = AppContext::for_test(
+        ws,
+        Config::default(),
+        db,
+        Arc::new(MockMuxer::succeeding()),
+        server.client_config(),
+    );
+
+    // 1. P2-17: Dry-run preview explicitly reports unmatched remote sibling P2 as `SkippedMissing`!
+    let preview = rename_with_report(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.planned, 3, "preview: {preview:?}");
+    assert_eq!(preview.skipped_missing, 1);
+    assert!(preview.items.iter().any(|i| {
+        i.media_id == 170_001
+            && i.cid == Some(5002)
+            && i.page == Some(2)
+            && i.status == RenameItemStatus::SkippedMissing
+    }));
+
+    // 2. CLI `rename()` without `--ignore-errors` returns `PartialFailure` due to missing P2 while
+    //    applying all 3 renames cleanly (P1 of 170001 + BOTH P1 and staged P2 of 455017605)!
+    let err = rename(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), ExitKind::PartialFailure);
+
+    // Verify P2-6: BOTH P1 and crash-staged `.fav-ren-777-0.mp4` of 455017605 were recovered!
+    assert!(!staged_p2.exists(), "staged .fav-ren-* must be renamed");
+    assert!(
+        out_dir
+            .join("Creator - MixedStaged - P01 One [BV1Q541167Qg].mp4")
+            .is_file()
+    );
+    assert!(
+        out_dir
+            .join("Creator - MixedStaged - P02 Two [BV1Q541167Qg].mp4")
+            .is_file()
+    );
+    let m2_pages = ctx.db.pages_for_media(455_017_605).await.unwrap();
+    assert_eq!(m2_pages.len(), 2);
+    assert!(
+        m2_pages
+            .iter()
+            .all(|p| p.state == MediaPageState::Completed.as_str())
+    );
+    assert_eq!(
+        ctx.db.get_media(455_017_605).await.unwrap().state,
+        MediaState::Completed.as_str()
+    );
+
+    // Verify P2-14: 170001's `media.title` and `media.bv_id` were updated in SQLite atomically!
+    let m1_after = ctx.db.get_media(170_001).await.unwrap();
+    assert_eq!(m1_after.title, "FreshNewTitle");
+    assert_eq!(m1_after.bv_id, "BV17x411w7KC");
+    let fresh_p1 = out_dir.join("Creator - FreshNewTitle - P01 Intro [BV17x411w7KC].mp4");
+    assert!(fresh_p1.is_file());
+
+    // 3. P2-14 idempotency: running the EXACT SAME `rename --to readable --fetch-missing-meta` a
+    //    second time MUST report `Unchanged` (0 renamed) instead of flipping back to `StaleOldTitle`!
+    let second = rename_with_report(
+        &ctx,
+        RenameOptions {
+            style: Some(FilenameStyle::Readable),
+            fetch_missing_meta: true,
+            output_dir: Some(out_dir.clone()),
+            apply: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second.renamed, 0,
+        "second run must be idempotent: {second:?}"
+    );
+    assert_eq!(second.unchanged, 3);
+    assert!(
+        fresh_p1.is_file(),
+        "file must NOT flip back to StaleOldTitle"
+    );
+}

@@ -33,6 +33,9 @@ pub struct MuxRequest {
     pub source_video_codec: Option<String>,
     pub source_audio_codec: Option<String>,
     pub metadata_comment: Option<String>,
+    /// When `true`, refuse to overwrite an already-existing file at `output` (publishing
+    /// atomically without replacement and cleaning up the `.part` file on collision).
+    pub no_overwrite: bool,
 }
 
 pub trait Muxer: Send + Sync {
@@ -172,6 +175,10 @@ impl FfmpegMuxer {
             })?;
         }
 
+        if req.no_overwrite {
+            ensure_output_absent(&req.output).await?;
+        }
+
         let part_path = make_part_path(&req.output);
         // Declared first so it drops AFTER `child_guard` kills/reaps ffmpeg.
         let mut part_guard = PartFileGuard::new(part_path.clone());
@@ -239,15 +246,19 @@ impl FfmpegMuxer {
             ));
         }
 
-        tokio::fs::rename(&part_path, &req.output)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to atomically move muxed output '{}' -> '{}'",
-                    part_path.display(),
-                    req.output.display()
-                )
-            })?;
+        if req.no_overwrite {
+            publish_mux_output_no_overwrite(&part_path, &req.output).await?;
+        } else {
+            tokio::fs::rename(&part_path, &req.output)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to atomically move muxed output '{}' -> '{}'",
+                        part_path.display(),
+                        req.output.display()
+                    )
+                })?;
+        }
         part_guard.disarm();
         Ok(())
     }
@@ -765,6 +776,78 @@ fn make_part_path(output: &Path) -> PathBuf {
     parent.join(format!(".fav-mux-{pid}-{seq}.part"))
 }
 
+fn is_empty_regular_file(meta: &std::fs::Metadata) -> bool {
+    !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() == 0
+}
+
+async fn ensure_output_absent(output: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(output).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if is_empty_regular_file(&meta) => Ok(()),
+        Ok(_) => Err(anyhow!(
+            "Refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+            output.display()
+        )),
+        Err(e) => Err(anyhow!(
+            "Failed inspecting output destination '{}': {e}",
+            output.display()
+        )),
+    }
+}
+
+async fn publish_mux_output_no_overwrite(part_path: &Path, output: &Path) -> Result<()> {
+    match tokio::fs::hard_link(part_path, output).await {
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(part_path).await;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Reconcile/pull treat 0-byte regular files as missing/invalid; allow replacing an
+            // empty non-symlink regular file atomically while refusing non-empty files, dirs,
+            // and all symlinks (even symlinks to 0-byte files).
+            match tokio::fs::symlink_metadata(output).await {
+                Ok(meta) if is_empty_regular_file(&meta) => {
+                    tokio::fs::rename(part_path, output).await.with_context(|| {
+                        format!(
+                            "Failed to atomically replace empty output '{}' -> '{}'",
+                            part_path.display(),
+                            output.display()
+                        )
+                    })
+                }
+                Ok(_) => Err(anyhow!(
+                    "Refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+                    output.display()
+                )),
+                Err(me) => Err(anyhow!(
+                    "Failed inspecting output destination '{}': {me}",
+                    output.display()
+                )),
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            ensure_output_absent(output).await?;
+            tokio::fs::rename(part_path, output).await.with_context(|| {
+                format!(
+                    "Failed to atomically move muxed output '{}' -> '{}'",
+                    part_path.display(),
+                    output.display()
+                )
+            })
+        }
+        Err(e) => Err(anyhow!(
+            "Failed to atomically publish muxed output '{}' -> '{}': {e}",
+            part_path.display(),
+            output.display()
+        )),
+    }
+}
+
 fn uses_faststart(output: &Path) -> bool {
     output
         .extension()
@@ -918,11 +1001,8 @@ pub mod test_support {
                 if let Some(msg) = fail {
                     return Err(anyhow!(msg));
                 }
-                if let Some(ref comment) = req.metadata_comment {
-                    comment_tags
-                        .lock()
-                        .unwrap()
-                        .insert(req.output.clone(), comment.clone());
+                if req.no_overwrite {
+                    super::ensure_output_absent(&req.output).await?;
                 }
                 if write_stub {
                     if let Some(parent) = req.output.parent()
@@ -934,7 +1014,48 @@ pub mod test_support {
                         Some(comment) => format!("{MOCK_STUB_PREFIX}{comment}\n").into_bytes(),
                         None => b"mock-mp4".to_vec(),
                     };
-                    tokio::fs::write(&req.output, payload).await?;
+                    if req.no_overwrite {
+                        use tokio::io::AsyncWriteExt as _;
+                        match tokio::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&req.output)
+                            .await
+                        {
+                            Ok(mut f) => {
+                                f.write_all(&payload).await?;
+                                f.flush().await?;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                match tokio::fs::symlink_metadata(&req.output).await {
+                                    Ok(meta) if super::is_empty_regular_file(&meta) => {
+                                        tokio::fs::write(&req.output, &payload).await?;
+                                    }
+                                    Ok(_) => {
+                                        return Err(anyhow!(
+                                            "Refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+                                            req.output.display()
+                                        ));
+                                    }
+                                    Err(me) => {
+                                        return Err(anyhow!(
+                                            "Failed inspecting output destination '{}': {me}",
+                                            req.output.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        tokio::fs::write(&req.output, payload).await?;
+                    }
+                }
+                if let Some(ref comment) = req.metadata_comment {
+                    comment_tags
+                        .lock()
+                        .unwrap()
+                        .insert(req.output.clone(), comment.clone());
                 }
                 Ok(())
             })
@@ -1281,6 +1402,7 @@ mod tests {
                     source_video_codec: None,
                     source_audio_codec: src_codec.map(str::to_string),
                     metadata_comment: Some((*tag).to_string()),
+                    ..Default::default()
                 })
                 .await
                 .unwrap_or_else(|e| panic!("audio mux failed for {file_name}: {e:#}"));
@@ -1323,6 +1445,7 @@ mod tests {
                 source_video_codec: None,
                 source_audio_codec: None,
                 metadata_comment: Some(durl_tag.to_string()),
+                ..Default::default()
             })
             .await
             .expect("durl audio extraction should succeed");
@@ -1843,6 +1966,186 @@ mod tests {
                 None,
                 "corrupt MP4 '{name}' must return None safely"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_no_overwrite_refuses_existing_output_and_cleans_part_while_force_overwrites() {
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join("protected.mp4");
+        std::fs::write(&existing, b"EXISTING_PROTECTED_CONTENT").unwrap();
+
+        // 1. MockMuxer respects `no_overwrite = true` without touching file or comment_tags.
+        let mock =
+            test_support::MockMuxer::succeeding().with_comment_tag(&existing, "fav:aid=1;cid=101");
+        let err = mock
+            .mux(MuxRequest {
+                video: Some(dir.path().join("v.part")),
+                audio: None,
+                output: existing.clone(),
+                metadata_comment: Some("fav:aid=1;cid=202".to_owned()),
+                no_overwrite: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Refusing to overwrite"),
+            "unexpected MockMuxer error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"EXISTING_PROTECTED_CONTENT"
+        );
+        assert_eq!(
+            mock.read_comment_tag(&existing).await.unwrap().as_deref(),
+            Some("fav:aid=1;cid=101")
+        );
+
+        // With `no_overwrite = false` (`--force`), MockMuxer overwrites cleanly.
+        mock.mux(MuxRequest {
+            video: Some(dir.path().join("v.part")),
+            audio: None,
+            output: existing.clone(),
+            metadata_comment: Some("fav:aid=1;cid=202".to_owned()),
+            no_overwrite: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.read_comment_tag(&existing).await.unwrap().as_deref(),
+            Some("fav:aid=1;cid=202")
+        );
+
+        // 2. Atomic helper `publish_mux_output_no_overwrite` refuses existing destination and leaves
+        //    existing content untouched.
+        let part = dir.path().join(".fav-mux-test.part");
+        let target = dir.path().join("atomic_target.mp4");
+        std::fs::write(&part, b"NEW_MUXED_DATA").unwrap();
+        std::fs::write(&target, b"OLD_DATA").unwrap();
+        let pub_err = publish_mux_output_no_overwrite(&part, &target)
+            .await
+            .unwrap_err();
+        assert!(pub_err.to_string().contains("Refusing to overwrite"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD_DATA");
+        // Succeeds cleanly when target does not exist and removes `.part`.
+        let fresh = dir.path().join("atomic_fresh.mp4");
+        publish_mux_output_no_overwrite(&part, &fresh)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"NEW_MUXED_DATA");
+        assert!(!part.exists());
+
+        // 2b. 0-byte empty regular file IS replaceable under `no_overwrite = true` (since
+        //     reconcile/pull treat 0-byte files as missing), whereas a symlink to a 0-byte file
+        //     MUST STILL be refused!
+        let empty_mock = dir.path().join("empty_mock.mp4");
+        std::fs::write(&empty_mock, b"").unwrap();
+        mock.mux(MuxRequest {
+            video: Some(dir.path().join("v.part")),
+            audio: None,
+            output: empty_mock.clone(),
+            metadata_comment: Some("fav:aid=1;cid=303".to_owned()),
+            no_overwrite: true,
+            ..Default::default()
+        })
+        .await
+        .expect("0-byte regular file must be replaceable under no_overwrite");
+        assert!(std::fs::metadata(&empty_mock).unwrap().len() > 0);
+
+        let part2 = dir.path().join(".fav-mux-empty.part");
+        let empty_atomic = dir.path().join("empty_atomic.mp4");
+        std::fs::write(&part2, b"REPLACED_EMPTY").unwrap();
+        std::fs::write(&empty_atomic, b"").unwrap();
+        publish_mux_output_no_overwrite(&part2, &empty_atomic)
+            .await
+            .expect("publish_mux_output_no_overwrite must replace 0-byte regular file");
+        assert_eq!(std::fs::read(&empty_atomic).unwrap(), b"REPLACED_EMPTY");
+        assert!(!part2.exists());
+
+        #[cfg(unix)]
+        {
+            let zero_target = dir.path().join("zero_target.mp4");
+            std::fs::write(&zero_target, b"").unwrap();
+            let zero_link = dir.path().join("zero_link.mp4");
+            std::os::unix::fs::symlink(&zero_target, &zero_link).unwrap();
+
+            let sym_mock_err = mock
+                .mux(MuxRequest {
+                    video: Some(dir.path().join("v.part")),
+                    audio: None,
+                    output: zero_link.clone(),
+                    no_overwrite: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(sym_mock_err.to_string().contains("Refusing to overwrite"));
+
+            let part3 = dir.path().join(".fav-mux-sym.part");
+            std::fs::write(&part3, b"SHOULD_NOT_WRITE").unwrap();
+            let sym_pub_err = publish_mux_output_no_overwrite(&part3, &zero_link)
+                .await
+                .unwrap_err();
+            assert!(sym_pub_err.to_string().contains("Refusing to overwrite"));
+            assert_eq!(std::fs::read(&zero_target).unwrap(), b"");
+            let _ = std::fs::remove_file(&part3);
+        }
+
+        // 3. Real FfmpegMuxer (when ffmpeg is available): refuses existing destination with
+        //    `no_overwrite = true`, replaces 0-byte regular files, cleans up `.part`, and
+        //    overwrites non-empty files when `no_overwrite = false`.
+        if has_ffmpeg().await
+            && let Some((vid, aud, _)) = generate_synthetic_streams(dir.path()).await
+        {
+            let real_empty = dir.path().join("real_empty.mp4");
+            std::fs::write(&real_empty, b"").unwrap();
+            let muxer = FfmpegMuxer::new(None);
+            muxer
+                .mux(MuxRequest {
+                    video: Some(vid.clone()),
+                    audio: Some(aud.clone()),
+                    output: real_empty.clone(),
+                    metadata_comment: Some("fav:aid=170001;cid=279786".to_owned()),
+                    no_overwrite: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("real FfmpegMuxer must replace 0-byte regular file under no_overwrite");
+            assert!(std::fs::metadata(&real_empty).unwrap().len() > 0);
+            assert!(list_part_files(dir.path()).is_empty());
+
+            let real_out = dir.path().join("real_protected.mp4");
+            std::fs::write(&real_out, b"KEEP_ME_REAL").unwrap();
+            let err = muxer
+                .mux(MuxRequest {
+                    video: Some(vid.clone()),
+                    audio: Some(aud.clone()),
+                    output: real_out.clone(),
+                    metadata_comment: Some("fav:aid=170001;cid=279786".to_owned()),
+                    no_overwrite: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Refusing to overwrite"));
+            assert_eq!(std::fs::read(&real_out).unwrap(), b"KEEP_ME_REAL");
+            assert!(list_part_files(dir.path()).is_empty());
+
+            muxer
+                .mux(MuxRequest {
+                    video: Some(vid),
+                    audio: Some(aud),
+                    output: real_out.clone(),
+                    metadata_comment: Some("fav:aid=170001;cid=279786".to_owned()),
+                    no_overwrite: false,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_ne!(std::fs::read(&real_out).unwrap(), b"KEEP_ME_REAL");
+            assert!(list_part_files(dir.path()).is_empty());
         }
     }
 }

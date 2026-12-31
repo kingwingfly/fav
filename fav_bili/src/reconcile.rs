@@ -115,8 +115,8 @@ pub struct ReconcileOptions {
     /// Verify only Layer 1 exact `local_path` entries and skip `DiskIndex::scan` / Layers 2–4
     /// (used by `fav rename --no-recheck`).
     pub layer1_only: bool,
-    /// Also reconcile `Completed` pages belonging to `Pending`/`Failed` partially-downloaded
-    /// medias (without resurrecting `Failed` medias back to `Pending`).
+    /// Also reconcile `Completed` pages belonging to `Pending`/`Failed`/`Downloading`
+    /// partially-downloaded medias (without resurrecting `Failed` medias back to `Pending`).
     pub include_partial_media_pages: bool,
     /// Remove the Layer 4 container-tag probe budget cap.
     pub deep: bool,
@@ -164,8 +164,8 @@ pub struct ReconcileReport {
     /// Unresolved 0-page legacy medias left unverified when the probe budget cap was reached.
     pub unverified_legacy_ids: Vec<i64>,
     pub matched_legacy: Vec<MatchedLegacyMedia>,
-    /// Media IDs in this report whose DB state was `Pending`/`Failed` (partial media), so
-    /// `apply_reconciliation` resets only missing pages without overwriting `media.state`.
+    /// Media IDs in this report whose DB state was `Pending`/`Failed`/`Downloading` (partial
+    /// media), so `apply_reconciliation` resets only missing pages without overwriting `media.state`.
     pub partial_media_ids: BTreeSet<i64>,
     pub tag_probes_performed: usize,
     pub tag_probe_budget_exceeded: bool,
@@ -1713,6 +1713,10 @@ async fn commit_bipartite_tier<'a>(
         // Filter out already-claimed entries and cached contradicting tags, and pick each page's top-scoring set.
         let mut single_choice_by_entry: HashMap<usize, Vec<(usize, CandidateEdge)>> =
             HashMap::new();
+        // Entries tied in `Ambiguous(MultipleMatchingFiles)` during this pass; quarantined right
+        // after scanning all pages so peer ambiguous pages still record ambiguity while weaker
+        // same-tier contenders and lower tiers (e.g. Tier 3b bare-AID) can never steal them (P2-9).
+        let mut ambiguous_to_quarantine: Vec<usize> = Vec::new();
 
         for page_idx in 0..n {
             if resolved_state[page_idx].is_some() {
@@ -1769,9 +1773,11 @@ async fn commit_bipartite_tier<'a>(
                 if !eliminated.is_empty() {
                     per_page_edges[page_idx].retain(|e| !eliminated.contains(&e.entry_idx));
                 }
-                if updated.is_empty() {
-                    // All probed candidates were eliminated by contradicting tags; keep unprobed
-                    // 9th+ ties (or lower-scoring edges) for the next iteration.
+                // P2-8: Only retry against lower-scoring edges when ALL tied candidates at
+                // `max_score` were actually probed (`unprobed.is_empty()`). When capped probing
+                // eliminated the first 8 while unprobed 9th+ ties remain, fall through below so
+                // an unprobed leftover can NEVER become an unverified singleton winner!
+                if updated.is_empty() && unprobed.is_empty() {
                     if !eliminated.is_empty() {
                         made_progress = true;
                     }
@@ -1793,6 +1799,7 @@ async fn commit_bipartite_tier<'a>(
                                 output_dir,
                                 &disk_index.entries[e.entry_idx].path,
                             ));
+                            ambiguous_to_quarantine.push(e.entry_idx);
                         }
                     }
                     report.ambiguous_pages.push(AmbiguousPage {
@@ -1815,6 +1822,10 @@ async fn commit_bipartite_tier<'a>(
                 .entry(chosen.entry_idx)
                 .or_default()
                 .push((page_idx, chosen));
+        }
+
+        for entry_idx in ambiguous_to_quarantine {
+            scratch.claim(&disk_index.entries[entry_idx].path);
         }
 
         // Resolve entry-level competitions deterministically in `entry_idx` order.
@@ -2494,8 +2505,8 @@ async fn commit_tag_matches<'a>(
     .await
 }
 
-/// Pass 4 (Tier 4): Staged bounded container-tag probing (Stage 4.0 already-cached tags ->
-/// Stage 4a exact `file_size` -> Stage 4b small-pool full probe `<= full_probe_threshold` OR
+/// Pass 4 (Tier 4): Staged bounded container-tag probing (Stage 4a exact `file_size` +
+/// cached Tier 2–3 tag commit -> Stage 4b small-pool full probe `<= full_probe_threshold` OR
 /// ranked remux-window + title/dir probe capped at `max_tag_probes`, unlimited when `options.deep`).
 async fn run_tier4_bounded_tag_probe<'a>(
     mut unresolved: Vec<PendingCheck<'a>>,
@@ -2510,25 +2521,8 @@ async fn run_tier4_bounded_tag_probe<'a>(
         return unresolved;
     }
 
-    // Stage 4.0 (F22): Commit any already-cached tag matches discovered during Tiers 2–3 before
-    // constructing new probe batches or early-returning when no uncached files remain.
-    if !scratch.tag_cache.is_empty() {
-        unresolved = commit_tag_matches(
-            unresolved,
-            disk_index,
-            muxer,
-            output_dir,
-            options.deep,
-            scratch,
-            report,
-        )
-        .await;
-        if unresolved.is_empty() {
-            return unresolved;
-        }
-    }
-
-    // Stage 4a: Exact `file_size` candidates (always probed first).
+    // Stage 4a: Probe exact `file_size` candidates FIRST so exact-size copies compete against
+    // changed-size Tier 2–3 cached tag matches via `EdgeScore` in `commit_tag_matches` (P2-10).
     let mut stage4a_indices: BTreeSet<usize> = BTreeSet::new();
     for item in &unresolved {
         if let Some(size_u64) = item.page.file_size.and_then(|s| u64::try_from(s).ok())
@@ -2537,7 +2531,9 @@ async fn run_tier4_bounded_tag_probe<'a>(
         {
             for &entry_idx in list {
                 let entry = &disk_index.entries[entry_idx];
-                if !scratch.is_claimed(&entry.path)
+                let key = scratch.path_key(&entry.path);
+                if !scratch.claimed.contains(&key)
+                    && !scratch.tag_cache.contains_key(&key)
                     && media_class_compatible(item.expected_class, entry.media_class)
                 {
                     stage4a_indices.insert(entry_idx);
@@ -2557,6 +2553,11 @@ async fn run_tier4_bounded_tag_probe<'a>(
             }
         }
         probe_entries_concurrent(&batch, disk_index, muxer, scratch).await;
+    }
+
+    // Commit both freshly probed Stage 4a matches and any already-cached Tier 2–3 tag matches
+    // before Stage 4b can early-return when no uncached files remain (F22 + P2-10).
+    if !scratch.tag_cache.is_empty() {
         unresolved = commit_tag_matches(
             unresolved,
             disk_index,
@@ -2567,10 +2568,9 @@ async fn run_tier4_bounded_tag_probe<'a>(
             report,
         )
         .await;
-    }
-
-    if unresolved.is_empty() {
-        return unresolved;
+        if unresolved.is_empty() {
+            return unresolved;
+        }
     }
 
     // Stage 4b: Remux / transcode / missing-size fallback on remaining eligible unclaimed files.
@@ -2774,10 +2774,12 @@ fn finalize_legacy_match(
             confidence,
         });
     } else {
-        let mut rel_paths: Vec<String> = matched_indices
-            .iter()
-            .map(|&idx| relative_local_path(output_dir, &disk_index.entries[idx].path))
-            .collect();
+        let mut rel_paths: Vec<String> = Vec::with_capacity(matched_indices.len());
+        for &idx in &matched_indices {
+            let entry = &disk_index.entries[idx];
+            scratch.claim(&entry.path);
+            rel_paths.push(relative_local_path(output_dir, &entry.path));
+        }
         rel_paths.sort();
         report.ambiguous_legacy_ids.push((media_row.id, rel_paths));
     }
@@ -2789,8 +2791,9 @@ fn finalize_legacy_match(
 /// - `>= 2` files with distinct canonical page numbers -> claim ALL files -> `matched_legacy`
 /// - duplicate same page / multiple markerless / mixed ambiguous -> `ambiguous_legacy_ids`
 ///
-/// Unmatched legacy medias also trigger bounded Tier 4 container-tag probing (prioritizing
-/// `.fav-ren-*` crash-recovery staging files) even when tracked `unresolved` is empty (F18).
+/// Also runs bounded Tier 4 container-tag probing (prioritizing `.fav-ren-*` crash-recovery
+/// staging files) both for unmatched legacy medias (F18) AND to supplement filename-matched
+/// legacy medias with unclaimed `.fav-ren-*` / deep-probed tag matches (P2-6).
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_legacy_medias(
     legacy_medias: &[&media::Model],
@@ -2802,7 +2805,17 @@ async fn reconcile_legacy_medias(
     scratch: &mut ReconcileScratch,
     report: &mut ReconcileReport,
 ) {
+    struct LegacyFilenameMatch<'a> {
+        media_row: &'a media::Model,
+        target_bvids: Vec<String>,
+        up_name: Option<&'a str>,
+        matched_indices: Vec<usize>,
+        confidence: MatchConfidence,
+    }
+
     let mut unmatched_legacy: Vec<(&media::Model, Vec<String>, Option<&str>)> = Vec::new();
+    let mut filename_matched: Vec<LegacyFilenameMatch<'_>> = Vec::new();
+    let mut filename_matched_entries: HashSet<usize> = HashSet::new();
 
     for &media_row in legacy_medias {
         report.total_checked_legacy += 1;
@@ -2836,6 +2849,7 @@ async fn reconcile_legacy_medias(
         for idx in canon_candidates {
             let entry = &disk_index.entries[idx];
             if scratch.is_claimed(&entry.path)
+                || filename_matched_entries.contains(&idx)
                 || entry.ident.contradicts_media(media_row.id, &target_bvids)
                 || scratch.has_contradicting_cached_media_tag(&entry.path, media_row.id)
             {
@@ -2873,6 +2887,7 @@ async fn reconcile_legacy_medias(
             for idx in sec_candidates {
                 let entry = &disk_index.entries[idx];
                 if scratch.is_claimed(&entry.path)
+                    || filename_matched_entries.contains(&idx)
                     || entry.ident.contradicts_media(media_row.id, &target_bvids)
                     || scratch.has_contradicting_cached_media_tag(&entry.path, media_row.id)
                 {
@@ -2890,40 +2905,54 @@ async fn reconcile_legacy_medias(
             continue;
         }
 
-        finalize_legacy_match(
+        filename_matched_entries.extend(matched_indices.iter().copied());
+        filename_matched.push(LegacyFilenameMatch {
             media_row,
+            target_bvids,
             up_name,
             matched_indices,
             confidence,
-            disk_index,
-            output_dir,
-            options,
-            scratch,
-            report,
-        );
+        });
     }
 
-    if unmatched_legacy.is_empty() {
+    if unmatched_legacy.is_empty() && filename_matched.is_empty() {
         return;
     }
 
-    // 3. Bounded Tier 4 container-tag probing for unresolved 0-page legacy medias (F18):
-    //    probe unclaimed, uncached eligible files (prioritizing `.fav-ren-*` crash-recovery
-    //    staging files!) so legacy medias recover via `fav:aid=...` even when 0 tracked pages
-    //    were unresolved.
+    // 3. Bounded Tier 4 container-tag probing for 0-page legacy medias (F18 + P2-6):
+    //    - For unmatched legacy medias: probe unclaimed, uncached eligible files (prioritizing
+    //      `.fav-ren-*` crash-recovery staging files!).
+    //    - For filename-matched legacy medias: ALSO inspect unclaimed `.fav-ren-*` files (and
+    //      eligible files under `--deep`) so a crash-staged sibling `.fav-ren-*.mp4` with a valid
+    //      `fav:aid;cid` tag is recovered alongside filename-matched siblings instead of orphaned.
     let mut remaining_eligible: Vec<usize> = Vec::new();
     for (entry_idx, entry) in disk_index.entries.iter().enumerate() {
         let key = scratch.path_key(&entry.path);
-        if scratch.claimed.contains(&key) || scratch.tag_cache.contains_key(&key) {
+        if scratch.claimed.contains(&key)
+            || scratch.tag_cache.contains_key(&key)
+            || filename_matched_entries.contains(&entry_idx)
+        {
             continue;
         }
-        let contradicts_all = unmatched_legacy
-            .iter()
-            .all(|(m, bvids, _)| entry.ident.contradicts_media(m.id, bvids));
-        if contradicts_all {
-            continue;
+        let is_fav_ren = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".fav-ren-"));
+        let needed_for_unmatched = !unmatched_legacy.is_empty()
+            && !unmatched_legacy
+                .iter()
+                .all(|(m, bvids, _)| entry.ident.contradicts_media(m.id, bvids));
+        let needed_for_filename_matched = !filename_matched.is_empty()
+            && (is_fav_ren || options.deep)
+            && !filename_matched.iter().all(|fm| {
+                entry
+                    .ident
+                    .contradicts_media(fm.media_row.id, &fm.target_bvids)
+            });
+        if needed_for_unmatched || needed_for_filename_matched {
+            remaining_eligible.push(entry_idx);
         }
-        remaining_eligible.push(entry_idx);
     }
 
     if !remaining_eligible.is_empty() {
@@ -2950,11 +2979,16 @@ async fn reconcile_legacy_medias(
                         .is_some_and(|n| n.starts_with(".fav-ren-"));
                     let tier = if is_fav_ren {
                         0u8
-                    } else if unmatched_legacy.iter().any(|(m, _, _)| {
-                        sanitized_variants(&m.title).iter().any(|v| {
-                            v.chars().count() >= 3 && entry.core_stem().contains(v.as_str())
+                    } else if unmatched_legacy
+                        .iter()
+                        .map(|(m, _, _)| *m)
+                        .chain(filename_matched.iter().map(|fm| fm.media_row))
+                        .any(|m| {
+                            sanitized_variants(&m.title).iter().any(|v| {
+                                v.chars().count() >= 3 && entry.core_stem().contains(v.as_str())
+                            })
                         })
-                    }) {
+                    {
                         1u8
                     } else {
                         2u8
@@ -2974,6 +3008,45 @@ async fn reconcile_legacy_medias(
                 report.tag_probe_budget_exceeded = true;
             }
         }
+    }
+
+    // Finalize filename-matched legacy medias, supplementing with any unclaimed container-tag hits
+    // for the same `media_row.id` (e.g. crash-staged `.fav-ren-*.mp4` or deep-probed siblings).
+    for LegacyFilenameMatch {
+        media_row,
+        target_bvids: _,
+        up_name,
+        mut matched_indices,
+        confidence,
+    } in filename_matched
+    {
+        let mut seen_idx: HashSet<usize> = matched_indices.iter().copied().collect();
+        for (idx, entry) in disk_index.entries.iter().enumerate() {
+            if seen_idx.contains(&idx) || filename_matched_entries.contains(&idx) {
+                continue;
+            }
+            let key = scratch.path_key(&entry.path);
+            if scratch.claimed.contains(&key) {
+                continue;
+            }
+            if let Some(Some((a, _))) = scratch.tag_cache.get(&key)
+                && *a == media_row.id
+            {
+                seen_idx.insert(idx);
+                matched_indices.push(idx);
+            }
+        }
+        finalize_legacy_match(
+            media_row,
+            up_name,
+            matched_indices,
+            confidence,
+            disk_index,
+            output_dir,
+            options,
+            scratch,
+            report,
+        );
     }
 
     // Match unresolved legacy medias against cached container tags (`fav:aid=...`).
@@ -3168,12 +3241,18 @@ async fn reconcile_slice(
         } else if report.tag_probe_budget_exceeded
             && disk_index.entries.iter().any(|entry| {
                 let key = scratch.path_key(&entry.path);
+                let exact_size = item
+                    .page
+                    .file_size
+                    .and_then(|s| u64::try_from(s).ok())
+                    .is_some_and(|sz| sz > 0 && sz == entry.size);
                 !scratch.claimed.contains(&key)
                     && !scratch.tag_cache.contains_key(&key)
                     && media_class_compatible(item.expected_class, entry.media_class)
-                    && !entry
-                        .ident
-                        .contradicts_media(item.media.id, &item.target_bvids)
+                    && (exact_size
+                        || !entry
+                            .ident
+                            .contradicts_media(item.media.id, &item.target_bvids))
             })
         {
             report.unverified_pages.push(MissingPage {
@@ -3667,13 +3746,19 @@ pub async fn find_existing_download(
                 is_multipage,
             );
 
+            let mut reject_contradicting_tag = false;
             if !is_multipage {
                 if matches!(pm, PageMatchResult::Contradiction(k) if k != query.page) {
                     continue;
                 }
             } else {
                 match pm {
-                    PageMatchResult::StrongMatch | PageMatchResult::CanonicalMatch => {}
+                    PageMatchResult::StrongMatch => {}
+                    // P2-16: same page number with a different part title may belong to a
+                    // replaced/reordered CID; probe container tag and reject contradictions.
+                    PageMatchResult::CanonicalMatch => {
+                        reject_contradicting_tag = true;
+                    }
                     PageMatchResult::NoMarker if query.page == 1 => {
                         needs_tag_confirm = true;
                     }
@@ -3693,6 +3778,20 @@ pub async fn find_existing_download(
                     });
                 }
                 continue;
+            }
+
+            if reject_contradicting_tag {
+                let raw = muxer.read_comment_tag(&entry.path).await.ok().flatten();
+                match raw.as_deref().and_then(parse_comment_tag) {
+                    Some((tag_aid, tag_cid)) if tag_aid == query.aid && tag_cid == query.cid => {
+                        return Some(ExistingDownloadMatch {
+                            path: entry.path.clone(),
+                            reason: DownloadSkipReason::MatchedByContainerTag,
+                        });
+                    }
+                    Some(_) => continue,
+                    None => {}
+                }
             }
 
             return Some(ExistingDownloadMatch {
@@ -6283,6 +6382,490 @@ mod tests {
                 media_id: 170_001,
                 cid: 1002,
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_filename_match_also_recovers_staged_fav_ren_and_deep_opaque_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        seed_completed_media(&db, 170_001, "BV17x411w7KC", "MixedLegacy").await;
+
+        // P1 matched by canonical filename, P2 crash-staged as `.fav-ren-*.mp4` with valid tag.
+        let p1 = out_dir.join("170001-MixedLegacy(1)-One.mp4");
+        let staged_p2 = out_dir.join(".fav-ren-999-0.mp4");
+        std::fs::write(&p1, b"mock-mp4\nfav:aid=170001;cid=1001\n").unwrap();
+        std::fs::write(&staged_p2, b"mock-mp4\nfav:aid=170001;cid=1002\n").unwrap();
+
+        let muxer = MockMuxer::succeeding();
+        let rep = reconcile_completed_medias(&db, &muxer, &out_dir, true, None)
+            .await
+            .unwrap();
+        assert!(
+            rep.matched_legacy.is_empty(),
+            "must not finalize only P1 while crash-staged P2 exists: {:?}",
+            rep.matched_legacy
+        );
+        assert_eq!(rep.ambiguous_legacy_ids.len(), 1);
+        assert_eq!(rep.ambiguous_legacy_ids[0].0, 170_001);
+        assert_eq!(
+            rep.ambiguous_legacy_ids[0].1,
+            vec![
+                ".fav-ren-999-0.mp4".to_owned(),
+                "170001-MixedLegacy(1)-One.mp4".to_owned(),
+            ]
+        );
+
+        // Under `--deep`, an opaque renamed tagged sibling (not `.fav-ren-*`) is ALSO recovered!
+        std::fs::remove_file(&staged_p2).unwrap();
+        let opaque_p2 = out_dir.join("renamed_clip_two.mp4");
+        std::fs::write(&opaque_p2, b"mock-mp4\nfav:aid=170001;cid=1002\n").unwrap();
+        let deep_rep = reconcile_completed_medias_with_options(
+            &db,
+            &muxer,
+            &out_dir,
+            true,
+            None,
+            ReconcileOptions {
+                deep: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(deep_rep.ambiguous_legacy_ids.len(), 1);
+        assert_eq!(
+            deep_rep.ambiguous_legacy_ids[0].1,
+            vec![
+                "170001-MixedLegacy(1)-One.mp4".to_owned(),
+                "renamed_clip_two.mp4".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tier4_budget_exceeded_exact_size_contradicting_filename_stays_unverified_not_missing()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // Two files with contradicting AID in filename (`455017605`), exact same size (40 bytes).
+        // The second one actually holds `(170001, 1001)` in its container tag!
+        let decoy = out_dir.join("455017605-OtherA.mp4");
+        let real = out_dir.join("455017605-OtherB.mp4");
+        let decoy_bytes = b"0123456789012345678901234567890123456789";
+        let real_bytes = b"mock-mp4\nfav:aid=170001;cid=1001\nPADDING";
+        assert_eq!(decoy_bytes.len(), 40);
+        assert_eq!(real_bytes.len(), 40);
+        std::fs::write(&decoy, decoy_bytes).unwrap();
+        std::fs::write(&real, real_bytes).unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        seed_completed_media(&db, 170_001, "BV17x411w7KC", "ExactSizeTarget").await;
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "P1".to_owned(),
+            "old/170001-ExactSizeTarget.mp4".to_owned(),
+            Some(40),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let muxer = MockMuxer::succeeding();
+        // Budget cap = 1 probes only `decoy` (`OtherA`), leaving `real` (`OtherB`) unprobed.
+        let capped = reconcile_completed_medias_with_options(
+            &db,
+            &muxer,
+            &out_dir,
+            true,
+            None,
+            ReconcileOptions {
+                deep: false,
+                full_probe_threshold: 0,
+                max_tag_probes: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(capped.tag_probe_budget_exceeded);
+        assert!(
+            capped.missing_pages.is_empty(),
+            "budget-truncated exact-size candidate must NOT turn page Missing: {:?}",
+            capped.missing_pages
+        );
+        assert_eq!(
+            capped.unverified_pages,
+            vec![MissingPage {
+                media_id: 170_001,
+                cid: 1001,
+            }]
+        );
+
+        // `apply_reconciliation` must preserve Completed state + recorded metadata!
+        let applied = apply_reconciliation(&db, &capped).await.unwrap();
+        assert_eq!(applied.reset_pages, 0);
+        assert_eq!(applied.reset_medias, 0);
+        assert_eq!(
+            db.pages_for_media(170_001).await.unwrap()[0].file_size,
+            Some(40)
+        );
+
+        // `--deep` probes both exact-size candidates and recovers `real` via ContainerTag!
+        let deep_rep = reconcile_completed_medias_with_options(
+            &db,
+            &muxer,
+            &out_dir,
+            true,
+            None,
+            ReconcileOptions {
+                deep: true,
+                full_probe_threshold: 0,
+                max_tag_probes: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(deep_rep.relocated.len(), 1);
+        assert_eq!(deep_rep.relocated[0].new_full_path, real);
+        assert_eq!(
+            deep_rep.relocated[0].confidence,
+            MatchConfidence::ContainerTag
+        );
+    }
+
+    #[tokio::test]
+    async fn bipartite_nine_way_tie_all_eight_probed_contradicting_never_accepts_unprobed_ninth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        seed_completed_media(&db, 170_001, "BV17x411w7KC", "AllNineContra").await;
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "P1".to_owned(),
+            "old/170001-AllNineContra.mp4".to_owned(),
+            Some(999_999),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut paths = Vec::new();
+        for i in 0..9 {
+            let sub = out_dir.join(format!("d{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let p = sub.join("UP - AllNineContra [BV17x411w7KC].mp4");
+            // All 9 carry contradicting tags!
+            std::fs::write(&p, b"mock-mp4\nfav:aid=170001;cid=9999\n").unwrap();
+            paths.push(p);
+        }
+
+        let muxer = MockMuxer::succeeding();
+        // Case A: 9th has contradicting tag -> capped (deep=false) must NOT accept unprobed 9th!
+        let capped_contra = reconcile_completed_medias(&db, &muxer, &out_dir, true, None)
+            .await
+            .unwrap();
+        assert!(
+            capped_contra.relocated.is_empty(),
+            "unprobed 9th candidate MUST NOT win without tag probing: {:?}",
+            capped_contra.relocated
+        );
+        assert_eq!(capped_contra.ambiguous_pages.len(), 1);
+        assert_eq!(
+            capped_contra.ambiguous_pages[0].reason,
+            AmbiguityReason::MultipleMatchingFiles
+        );
+
+        // With deep=true, all 9 contradicting tags are eliminated cleanly -> Missing!
+        let deep_contra = reconcile_completed_medias_with_options(
+            &db,
+            &muxer,
+            &out_dir,
+            true,
+            None,
+            ReconcileOptions {
+                deep: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(deep_contra.relocated.is_empty());
+        assert!(deep_contra.ambiguous_pages.is_empty());
+        assert_eq!(deep_contra.missing_pages.len(), 1);
+
+        // Case B: 9th is untagged while first 8 are contradicting -> capped STILL refuses unprobed
+        // 9th, whereas deep=true verifies all 9 and uniquely accepts the 9th!
+        std::fs::write(&paths[8], b"untagged-equal-len-bytes-33-len!\n").unwrap();
+        let capped_untagged = reconcile_completed_medias(&db, &muxer, &out_dir, true, None)
+            .await
+            .unwrap();
+        assert!(capped_untagged.relocated.is_empty());
+        assert_eq!(capped_untagged.ambiguous_pages.len(), 1);
+
+        let deep_untagged = reconcile_completed_medias_with_options(
+            &db,
+            &muxer,
+            &out_dir,
+            true,
+            None,
+            ReconcileOptions {
+                deep: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(deep_untagged.ambiguous_pages.is_empty());
+        assert_eq!(deep_untagged.relocated.len(), 1);
+        assert_eq!(deep_untagged.relocated[0].new_full_path, paths[8]);
+    }
+
+    #[tokio::test]
+    async fn multiple_matching_files_quarantines_tied_candidates_from_weaker_tier3b_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // Two equally scored untagged canonical Tier 3a candidates for Media A (170001).
+        // The first also mentions Media B's bare AID (`av455017605`), which would match Tier 3b
+        // for Media B if not quarantined!
+        let f1 = out_dir.join("Demo [av170001] vs av455017605.mp4");
+        let f2 = out_dir.join("Demo [av170001] copy.mp4");
+        std::fs::write(&f1, b"untagged-file-one").unwrap();
+        std::fs::write(&f2, b"untagged-file-two").unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        seed_completed_media(&db, 170_001, "BV17x411w7KC", "Demo").await;
+        db.upsert_medias([media::Model {
+            id: 455_017_605,
+            bv_id: "BV1Q541167Qg".to_owned(),
+            title: "Other".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 455_017_605,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "P1".to_owned(),
+            "old/170001-Demo.mp4".to_owned(),
+            Some(99_999),
+            None,
+        )
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            455_017_605,
+            2001,
+            1,
+            "P1".to_owned(),
+            "old/455017605-Other.mp4".to_owned(),
+            Some(88_888),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let muxer = MockMuxer::succeeding();
+        let rep = reconcile_completed_medias(&db, &muxer, &out_dir, true, None)
+            .await
+            .unwrap();
+        assert!(
+            rep.relocated.is_empty(),
+            "Media B must NOT steal Media A's quarantined ambiguous candidate: {:?}",
+            rep.relocated
+        );
+        assert_eq!(rep.ambiguous_pages.len(), 1);
+        assert_eq!(rep.ambiguous_pages[0].media_id, 170_001);
+        assert_eq!(
+            rep.ambiguous_pages[0].reason,
+            AmbiguityReason::MultipleMatchingFiles
+        );
+        assert_eq!(
+            rep.missing_pages,
+            vec![MissingPage {
+                media_id: 455_017_605,
+                cid: 2001,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn tier4_stage4a_exact_size_copy_beats_changed_size_tier3_cached_tag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let exact_payload = b"mock-mp4\nfav:aid=170001;cid=1002\nEXACT_BYTES_1234567890";
+        let changed_payload = b"mock-mp4\nfav:aid=170001;cid=1002\n";
+        assert_ne!(exact_payload.len(), changed_payload.len());
+
+        // 1. Markerless changed-size file probed & cached during P1's Tier 3 markerless check.
+        let cached_changed = out_dir.join("UP - MultiCached [BV17x411w7KC].mp4");
+        std::fs::write(&cached_changed, changed_payload).unwrap();
+        // 2. Opaque-named exact-size copy only discovered by Stage 4a exact `file_size` probe!
+        let exact_copy = out_dir.join("opaque_exact_p2.mp4");
+        std::fs::write(&exact_copy, exact_payload).unwrap();
+
+        let db = Db::open_in_memory().await.unwrap();
+        seed_completed_media(&db, 170_001, "BV17x411w7KC", "MultiCached").await;
+        db.mark_page_completed(
+            170_001,
+            1001,
+            1,
+            "PartOne".to_owned(),
+            "old/170001-MultiCached(1)-PartOne.mp4".to_owned(),
+            Some(99_999),
+            None,
+        )
+        .await
+        .unwrap();
+        db.mark_page_completed(
+            170_001,
+            1002,
+            2,
+            "PartTwo".to_owned(),
+            "old/170001-MultiCached(2)-PartTwo.mp4".to_owned(),
+            Some(exact_payload.len() as i64),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let muxer = MockMuxer::succeeding();
+        let rep = reconcile_completed_medias(&db, &muxer, &out_dir, true, None)
+            .await
+            .unwrap();
+        assert_eq!(rep.relocated.len(), 1, "relocated: {:?}", rep.relocated);
+        assert_eq!(rep.relocated[0].cid, 1002);
+        assert_eq!(
+            rep.relocated[0].new_full_path, exact_copy,
+            "Stage 4a exact-size copy must beat changed-size Tier-3-cached copy"
+        );
+        assert_eq!(rep.relocated[0].confidence, MatchConfidence::ContainerTag);
+    }
+
+    #[tokio::test]
+    async fn find_existing_download_rejects_multipage_canonical_match_with_contradicting_cid_tag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // Previously downloaded P2 with old part name + old CID tag (`cid=2001`).
+        let old_p2 = out_dir.join("Creator - Series - P02 OldPart [BV17x411w7KC].mp4");
+        std::fs::write(&old_p2, b"mock-mp4\nfav:aid=170001;cid=2001\n").unwrap();
+
+        let expected_new = out_dir.join("Creator - Series - P02 NewPart [BV17x411w7KC].mp4");
+        let expected_legacy = out_dir.join("170001-Series(2)-NewPart.mp4");
+        let index = ShallowDirIndex::default();
+        let muxer = MockMuxer::succeeding();
+
+        // 1. New/reordered P2 (`cid=2002`, different part title -> `CanonicalMatch`) MUST NOT
+        //    be skipped when the existing file carries contradicting `cid=2001`!
+        let rejected = find_existing_download(
+            &index,
+            &muxer,
+            &DownloadSkipQuery {
+                aid: 170_001,
+                bv_id: "BV17x411w7KC",
+                up_name: Some("Creator"),
+                title: "Series",
+                cid: 2002,
+                page: 2,
+                total_pages: 3,
+                part: "NewPart",
+                output_dir: &out_dir,
+                expected_new_path: &expected_new,
+                expected_legacy_path: &expected_legacy,
+                expected_media_class: MediaClass::Video,
+                required_exact_ext: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            rejected, None,
+            "contradicting CID tag on multipage CanonicalMatch must NOT skip download"
+        );
+
+        // 2. Same CID (`cid=2001`) with edited part title DOES skip via `MatchedByContainerTag`.
+        let matched_tag = find_existing_download(
+            &index,
+            &muxer,
+            &DownloadSkipQuery {
+                aid: 170_001,
+                bv_id: "BV17x411w7KC",
+                up_name: Some("Creator"),
+                title: "Series",
+                cid: 2001,
+                page: 2,
+                total_pages: 3,
+                part: "NewPart",
+                output_dir: &out_dir,
+                expected_new_path: &expected_new,
+                expected_legacy_path: &expected_legacy,
+                expected_media_class: MediaClass::Video,
+                required_exact_ext: None,
+            },
+        )
+        .await
+        .expect("matching CID tag should skip");
+        assert_eq!(matched_tag.path, old_p2);
+        assert_eq!(
+            matched_tag.reason,
+            DownloadSkipReason::MatchedByContainerTag
+        );
+
+        // 3. Untagged legacy file with CanonicalMatch still skips via `MatchedByIdentity`.
+        std::fs::write(&old_p2, b"untagged-legacy-bytes").unwrap();
+        let matched_untagged = find_existing_download(
+            &index,
+            &muxer,
+            &DownloadSkipQuery {
+                aid: 170_001,
+                bv_id: "BV17x411w7KC",
+                up_name: Some("Creator"),
+                title: "Series",
+                cid: 2002,
+                page: 2,
+                total_pages: 3,
+                part: "NewPart",
+                output_dir: &out_dir,
+                expected_new_path: &expected_new,
+                expected_legacy_path: &expected_legacy,
+                expected_media_class: MediaClass::Video,
+                required_exact_ext: None,
+            },
+        )
+        .await
+        .expect("untagged CanonicalMatch should still skip");
+        assert_eq!(matched_untagged.path, old_p2);
+        assert_eq!(
+            matched_untagged.reason,
+            DownloadSkipReason::MatchedByIdentity
         );
     }
 }

@@ -698,8 +698,9 @@ impl Db {
     }
 
     /// Return medias eligible for disk reconciliation: all `Completed` medias, plus when
-    /// `include_partial` is `true`, `Pending` and `Failed` medias that already have at least one
-    /// `Completed` `media_page` row. Never includes `Skipped`, `Expired`, or `PermissionDenied`.
+    /// `include_partial` is `true`, `Pending`, `Failed`, and `Downloading` medias that already
+    /// have at least one `Completed` `media_page` row. Never includes `Skipped`, `Expired`, or
+    /// `PermissionDenied`.
     pub async fn reconcilable_medias(
         &self,
         active_only: bool,
@@ -726,10 +727,11 @@ impl Db {
             .add(media::Column::State.eq(MediaState::Completed.as_str()))
             .add(
                 Condition::all()
-                    .add(
-                        media::Column::State
-                            .is_in([MediaState::Pending.as_str(), MediaState::Failed.as_str()]),
-                    )
+                    .add(media::Column::State.is_in([
+                        MediaState::Pending.as_str(),
+                        MediaState::Failed.as_str(),
+                        MediaState::Downloading.as_str(),
+                    ]))
                     .add(Expr::exists(has_completed_page)),
             );
 
