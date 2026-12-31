@@ -30,6 +30,7 @@ Commands:
   pull        Download and mux pending medias from activated sets/UPs (use `fav download` for untracked videos) [alias: p]
   sync        Fetch metadata and pull pending medias in one command [alias: s]
   download    Download arbitrary Bilibili videos/audio without modifying the workspace DB [alias: dl]
+  rename      Safely rename downloaded media files to match a filename preset [alias: mv, migrate]
   like        Like (or unlike) Bilibili medias by BVID/AID/URL, set, or stdin
   status      Show workspace summary, media counts, and top UPs
   doctor      Diagnose workspace DB, permissions, ffmpeg, disk sync, and account cookies
@@ -99,6 +100,10 @@ fav dl BV1Q541167Qg
 fav dl "https://www.bilibili.com/video/BV1Q541167Qg/?p=2" --sound-only --audio-format flac
 fav dl "https://b23.tv/example" --anonymous
 
+# Rename / migrate downloaded files between presets (`legacy`, `readable`, `by-up`)
+fav rename --to readable --dry-run
+fav rename --to by-up --apply --save-config
+
 # Inspect effective configuration
 fav config show
 fav config path
@@ -123,7 +128,7 @@ fav schedule --target systemd --interval 3h --install
 
 ### Configuration
 
-`fav` merges `~/.config/fav/config.toml` with `<workspace>/.fav/config.toml` (supporting `output_dir`, `tmp_dir`, `jobs`, `api_concurrency`, `limit_rate`, `clarity`/`quality`, `codec`, `sound_only`, `audio_format`, `recheck`, `prune`, `no_progress`, `color`, and `ffmpeg_path`). Run `fav config show` to inspect effective settings and provenance.
+`fav` merges `~/.config/fav/config.toml` with `<workspace>/.fav/config.toml` (supporting `output_dir`, `tmp_dir`, `filename_style`, `jobs`, `api_concurrency`, `limit_rate`, `clarity`/`quality`, `codec`, `sound_only`, `audio_format`, `recheck`, `prune`, `no_progress`, `color`, and `ffmpeg_path`). Run `fav config show` to inspect effective settings and provenance.
 
 ## License
 

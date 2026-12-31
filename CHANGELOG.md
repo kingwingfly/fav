@@ -10,6 +10,13 @@ Note: In this file, do not use the hard wrap in the middle of a sentence for com
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-31
+
+- add backward-compatible filename presets (`legacy`, `readable`, `by-up`) via `filename_style` in `config.toml` and CLI `--style` across `fav init`, `fav pull`, `fav sync`, and `fav download`: fresh `fav init` workspaces default to `readable` while existing workspaces stay `legacy`, with Migration #5 (`media_up.is_owner`) tracking each media's primary uploader (#170)
+- add `fav rename` (aliases `mv`, `migrate`) to safely migrate downloaded media files between presets with dry-run preview by default, crash-safe 2-phase renames, `--save-config`, `--subdirs <auto|preserve|flatten>`, `--on-conflict <skip|suffix|fail>`, `--fetch-missing-meta`, and dynamic/static shell completions across Bash, Zsh, Fish, PowerShell, and Nushell (#170)
+- upgrade disk reconciliation to a balanced T0–T4 engine with an in-process MP4/M4A `©cmt` metadata box reader, `Ambiguous`/`Unverified` safety protection, `--deep` full probing across `fav pull`/`sync`/`doctor`/`rename`, and `fav download` depth-1 existing-file skip detection (#170)
+- improve Apple/QuickTime HEVC playback compatibility and muxer safety: tag HEVC MP4/MOV outputs with `-tag:v hvc1`, emit `-f mov` + `-movflags +faststart` for `.mov` containers, guard against forcing `hvc1` on Dolby Vision (`qn=126`) streams, and normalize `ffmpeg`/`ffprobe` paths containing leading `-`, `:`, or `,` (`0deb5a2`, `8b33c75`)
+
 ## [1.4.0] - 2026-11-27
 
 - overhaul CLI and muxer architecture: replace linked `avmux` with a runtime `ffmpeg` subprocess muxer (zero build-time FFmpeg or `pkgconf` dependency), add `fav init`, `fav sync`, `fav status`, `fav doctor`, `fav media reset`/`skip`, `fav schedule`, `.fav/config.toml` + `~/.config/fav/config.toml` config support, interactive TTY fuzzy multi-select picker, semantic exit codes (`0`–`4`), private `0700`/`0600` workspace locking, and ANSI/width-aware Markdown tables (#154)
