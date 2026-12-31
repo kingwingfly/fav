@@ -410,6 +410,7 @@ async fn real_ffmpeg_audio_only_formats_durl_vn_and_comment_tag_roundtrip() {
                 source_video_codec: None,
                 source_audio_codec: src_codec.map(str::to_owned),
                 metadata_comment: Some((*tag).to_owned()),
+                ..Default::default()
             })
             .await
             .unwrap_or_else(|e| panic!("mux failed for {name}: {e:#}"));
@@ -459,6 +460,7 @@ async fn real_ffmpeg_audio_only_formats_durl_vn_and_comment_tag_roundtrip() {
                 source_video_codec: None,
                 source_audio_codec: None,
                 metadata_comment: Some(tag.to_owned()),
+                ..Default::default()
             })
             .await
             .unwrap_or_else(|e| panic!("durl -vn mux failed for {name}: {e:#}"));

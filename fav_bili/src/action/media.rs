@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context as _, anyhow};
 use console::Term;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     context::AppContext,
@@ -14,8 +14,8 @@ use crate::{
     error::{AppError, AppResult},
     id_parse::{MediaIdent, parse_media_idents},
     reconcile::{
-        ReconcileReport, apply_reconciliation, reconcile_completed_medias,
-        reconcile_completed_medias_scoped,
+        ReconcileOptions, ReconcileReport, apply_reconciliation,
+        reconcile_completed_medias_scoped_with_options, reconcile_completed_medias_with_options,
     },
     state::MediaState,
 };
@@ -44,7 +44,7 @@ async fn ensure_media_exists(ctx: &AppContext, aid: i64, raw: &str) -> AppResult
     }
 }
 
-async fn resolve_media_ids(ctx: &AppContext, targets: &[String]) -> AppResult<Vec<i64>> {
+pub(crate) async fn resolve_media_ids(ctx: &AppContext, targets: &[String]) -> AppResult<Vec<i64>> {
     let idents = parse_media_idents(targets).map_err(AppError::usage)?;
     let mut ids = Vec::with_capacity(idents.len());
     for (raw, ident) in targets.iter().zip(idents) {
@@ -87,15 +87,20 @@ async fn plan_reset(ctx: &AppContext, opts: &MediaResetOptions) -> AppResult<Res
 
     let (missing_report, inactive_missing_medias) = if opts.missing {
         let output_dir = ctx.effective_output_dir(opts.output_dir.as_deref());
+        let reconcile_opts = ReconcileOptions {
+            sound_only_hint: ctx.effective_sound_only(false),
+            ..Default::default()
+        };
         if !explicit_ids.is_empty() {
             let explicit_id_set: HashSet<i64> = explicit_ids.iter().copied().collect();
             let active_only = !opts.include_inactive;
-            let rep = reconcile_completed_medias(
+            let rep = reconcile_completed_medias_with_options(
                 &ctx.db,
                 ctx.muxer.as_ref(),
                 &output_dir,
                 active_only,
                 Some(&explicit_id_set),
+                reconcile_opts,
             )
             .await?;
             let inactive_missing = if active_only {
@@ -108,12 +113,13 @@ async fn plan_reset(ctx: &AppContext, opts: &MediaResetOptions) -> AppResult<Res
                 if inactive_targets.is_empty() {
                     0
                 } else {
-                    reconcile_completed_medias(
+                    reconcile_completed_medias_with_options(
                         &ctx.db,
                         ctx.muxer.as_ref(),
                         &output_dir,
                         false,
                         Some(&inactive_targets),
+                        reconcile_opts,
                     )
                     .await?
                     .affected_missing_media_ids()
@@ -124,13 +130,24 @@ async fn plan_reset(ctx: &AppContext, opts: &MediaResetOptions) -> AppResult<Res
             };
             (Some(rep), inactive_missing)
         } else if opts.include_inactive {
-            let rep =
-                reconcile_completed_medias(&ctx.db, ctx.muxer.as_ref(), &output_dir, false, None)
-                    .await?;
+            let rep = reconcile_completed_medias_with_options(
+                &ctx.db,
+                ctx.muxer.as_ref(),
+                &output_dir,
+                false,
+                None,
+                reconcile_opts,
+            )
+            .await?;
             (Some(rep), 0usize)
         } else {
-            let scoped =
-                reconcile_completed_medias_scoped(&ctx.db, ctx.muxer.as_ref(), &output_dir).await?;
+            let scoped = reconcile_completed_medias_scoped_with_options(
+                &ctx.db,
+                ctx.muxer.as_ref(),
+                &output_dir,
+                reconcile_opts,
+            )
+            .await?;
             let inactive_missing = scoped.inactive.affected_missing_media_ids().len();
             (Some(scoped.active), inactive_missing)
         }
@@ -256,8 +273,24 @@ pub async fn reset(ctx: &AppContext, opts: MediaResetOptions) -> AppResult<()> {
     if opts.dry_run {
         let preview_ids = compute_dry_run_preview_ids(ctx, &opts, &plan).await?;
         if let Some(ref rep) = plan.missing_report {
+            let amb_note = if rep.total_ambiguous_items() > 0 {
+                format!(
+                    ", {} ambiguous item(s) (would skip)",
+                    rep.total_ambiguous_items()
+                )
+            } else {
+                String::new()
+            };
+            let unv_note = if rep.total_unverified_items() > 0 {
+                format!(
+                    ", {} unverified item(s) (probe cap; would preserve)",
+                    rep.total_unverified_items()
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "Dry run: found {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s); would reset {} media(s) to Pending.",
+                "Dry run: found {} relocated file(s) (would relink), {} missing page(s) and {} missing legacy media(s){amb_note}{unv_note}; would reset {} media(s) to Pending.",
                 rep.relocated.len(),
                 rep.missing_pages.len(),
                 rep.missing_legacy_ids.len(),
@@ -364,6 +397,35 @@ pub async fn reset(ctx: &AppContext, opts: MediaResetOptions) -> AppResult<()> {
             info!(
                 "Relinked {} relocated/renamed file(s) in DB.",
                 applied.relinked_pages
+            );
+        }
+        for amb in &rep.ambiguous_pages {
+            warn!(
+                "Skipped ambiguous media<{}> P{} ({:?}; candidates: {}); preserved Completed state (resolve manually).",
+                amb.media_id,
+                amb.page,
+                amb.reason,
+                amb.candidates.join(", ")
+            );
+        }
+        for (media_id, paths) in &rep.ambiguous_legacy_ids {
+            warn!(
+                "Skipped ambiguous legacy media<{media_id}> (candidates: {}); preserved Completed state (resolve manually).",
+                paths.join(", ")
+            );
+        }
+        if rep.total_unverified_items() > 0 {
+            warn!(
+                "Preserved {} unverified item(s) ({} page(s), {} legacy media(s)) without resetting because the container-tag probe cap ({} probes) was reached; run `fav doctor --deep` or `fav pull --recheck --deep` to verify remaining unclaimed files.",
+                rep.total_unverified_items(),
+                rep.unverified_pages.len(),
+                rep.unverified_legacy_ids.len(),
+                rep.tag_probes_performed
+            );
+        } else if rep.tag_probe_budget_exceeded {
+            warn!(
+                "Container-tag probe cap reached ({} probes) on a large mixed directory; run `fav doctor --deep` to verify remaining unclaimed files.",
+                rep.tag_probes_performed
             );
         }
         if !opts.include_inactive && plan.inactive_missing_medias > 0 {

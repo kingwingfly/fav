@@ -13,16 +13,18 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     api::{BiliApiError, BiliClient, BiliClientConfig},
-    config::{Config, Workspace},
+    config::{Config, Workspace, default_filename_style},
     context::{DEFAULT_JOBS, RuntimeOptions},
     db::Db,
     downloader::{
-        PageTarget, StreamDownloadParams, build_safe_filename, download_and_mux_page,
-        fetch_page_playurl, preview_extension,
+        PageTarget, StreamDownloadParams, download_and_mux_page, fetch_page_playurl,
+        preview_extension,
     },
     error::{AppError, AppResult},
     id_parse::{parse_media_target, parse_page_spec, parse_short_link},
     muxer::{FfmpegMuxer, Muxer},
+    naming::{FilenameContext, FilenameStyle, build_media_path},
+    reconcile::{DownloadSkipQuery, MediaClass, ShallowDirIndex, find_existing_download},
     response::{Page, select_best_audio},
     state::{AudioFormat, VideoClarity, VideoCodec},
     table::write_stdout_line,
@@ -45,6 +47,7 @@ pub struct DownloadOptions {
     pub anonymous: bool,
     pub dry_run: bool,
     pub ignore_errors: bool,
+    pub filename_style: Option<FilenameStyle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,9 +118,11 @@ pub async fn download(runtime: RuntimeOptions, opts: DownloadOptions) -> AppResu
         None
     };
 
+    let in_workspace = workspace.is_some();
     let muxer: Arc<dyn Muxer> = Arc::new(FfmpegMuxer::new(config.ffmpeg_path.clone()));
     download_with_env(
         db.as_ref(),
+        in_workspace,
         config,
         muxer,
         BiliClientConfig::default(),
@@ -130,6 +135,7 @@ pub async fn download(runtime: RuntimeOptions, opts: DownloadOptions) -> AppResu
 /// Injectable untracked download engine (zero DB writes, zero workspace lock) for CLI & integration tests.
 pub async fn download_with_env(
     db: Option<&Db>,
+    in_workspace: bool,
     config: Config,
     muxer: Arc<dyn Muxer>,
     api_config: BiliClientConfig,
@@ -141,6 +147,7 @@ pub async fn download_with_env(
     let cfg_clarity = config.parsed_clarity()?;
     let cfg_codec = config.parsed_codec()?;
     let cfg_audio_fmt = config.parsed_audio_format()?;
+    let cfg_style = config.parsed_filename_style()?;
     let cfg_color = config.parsed_color()?;
     if config.no_progress == Some(true) {
         runtime.no_progress = true;
@@ -187,6 +194,10 @@ pub async fn download_with_env(
     let audio_format = opts.audio_format.or(cfg_audio_fmt).unwrap_or_default();
     let clarity = opts.clarity.or(cfg_clarity).unwrap_or_default();
     let codec = opts.codec.or(cfg_codec);
+    let filename_style = opts
+        .filename_style
+        .or(cfg_style)
+        .unwrap_or_else(|| default_filename_style(in_workspace));
 
     // Resolve read-only auth sessions (NEVER writes DB, NEVER touches inactive accounts).
     let mut sessions: Vec<(Option<String>, BiliClient, bool)> = Vec::new();
@@ -218,7 +229,7 @@ pub async fn download_with_env(
         };
         let ext = preview_extension(sound_only, audio_format);
         eprintln!(
-            "[dry-run] Output directory: {} ({} target(s), auth={auth_label}, ext=.{ext})",
+            "[dry-run] Output directory: {} ({} target(s), auth={auth_label}, style={filename_style}, ext=.{ext})",
             output_dir.display(),
             targets.len()
         );
@@ -269,6 +280,7 @@ pub async fn download_with_env(
     let _tmp_cleanup = EmptyDirGuard::new(tmp_dir.clone(), owns_tmp_dir);
 
     let multi_progress = build_multi_progress(&runtime);
+    let shallow_index = Arc::new(ShallowDirIndex::default());
     let global_cancel = CancellationToken::new();
 
     let mut remaining: Vec<ResolvedTarget> = targets;
@@ -309,6 +321,8 @@ pub async fn download_with_env(
             limit_rate,
             try_look: *try_look,
             ephemeral_staging: true,
+            filename_style,
+            no_overwrite: !opts.force,
         });
         let session_cancel = global_cancel.child_token();
         let output_dir_arc = Arc::new(output_dir.clone());
@@ -332,6 +346,7 @@ pub async fn download_with_env(
                 let tmp_dir = tmp_dir_arc.clone();
                 let params = stream_params.clone();
                 let explicit_pages = explicit_pages_arc.clone();
+                let shallow_index = shallow_index.clone();
                 let mp = mp_arc.clone();
                 async move {
                     if token.is_cancelled() {
@@ -348,6 +363,7 @@ pub async fn download_with_env(
                         all_pages,
                         force,
                         is_authenticated,
+                        &shallow_index,
                         mp.as_ref(),
                         token,
                     )
@@ -444,6 +460,7 @@ async fn download_single_target(
     all_pages: bool,
     force: bool,
     is_authenticated: bool,
+    shallow_index: &ShallowDirIndex,
     multi_progress: Option<&MultiProgress>,
     cancel: CancellationToken,
 ) -> TargetOutcome {
@@ -484,7 +501,9 @@ async fn download_single_target(
         Err(e) => return TargetOutcome::Failed(format!("{e:#}")),
     };
 
-    let only_one_page = info.pages.len() == 1;
+    // Always use `info.pages.len()` (NOT `selected_pages.len()`) so `--page` or `?p=N` on a
+    // multi-page video produces consistent `P03` naming rather than treating it as single-page.
+    let total_pages = info.pages.len();
     let bv_id = if !info.bvid.trim().is_empty() {
         info.bvid.as_str()
     } else {
@@ -495,6 +514,8 @@ async fn download_single_target(
     } else {
         bv_id
     };
+    let up_name = (!info.owner.name.trim().is_empty()).then_some(info.owner.name.as_str());
+    let up_id = (info.owner.mid > 0).then_some(info.owner.mid);
 
     let mut downloaded_pages = 0usize;
 
@@ -506,24 +527,64 @@ async fn download_single_target(
             return TargetOutcome::Cancelled;
         }
 
-        // Fast pre-check before playurl when output extension is statically known.
+        // Fast pre-check before playurl when output extension is statically known:
+        // O(1) stat on current + legacy paths, then non-recursive depth-1 identity check.
         if !force && let Some(static_ext) = static_output_extension(params) {
-            let file_name = build_safe_filename(
-                target.aid,
-                media_title,
+            let fn_ctx = FilenameContext {
+                aid: target.aid,
+                bv_id,
+                up_name,
+                up_id,
+                title: media_title,
+                cid: Some(cid),
                 page,
-                &part,
-                only_one_page,
-                static_ext,
-            );
-            let candidate = output_dir.join(&file_name);
-            if tokio::fs::metadata(&candidate)
-                .await
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
+                total_pages,
+                part: &part,
+                ext: static_ext,
+            };
+            let rendered_new = build_media_path(params.filename_style, &fn_ctx);
+            let rendered_legacy = if params.filename_style == FilenameStyle::Legacy {
+                rendered_new.clone()
+            } else {
+                build_media_path(FilenameStyle::Legacy, &fn_ctx)
+            };
+            let expected_new_path = output_dir.join(&rendered_new.rel_path);
+            let expected_legacy_path = output_dir.join(&rendered_legacy.rel_path);
+            let expected_media_class = if params.sound_only {
+                MediaClass::Audio
+            } else {
+                MediaClass::Video
+            };
+            let required_exact_ext = if params.sound_only {
+                params.audio_format.extension()
+            } else {
+                None
+            };
+            if let Some(matched) = find_existing_download(
+                shallow_index,
+                muxer,
+                &DownloadSkipQuery {
+                    aid: target.aid,
+                    bv_id,
+                    up_name,
+                    title: media_title,
+                    cid,
+                    page: page as i32,
+                    total_pages,
+                    part: &part,
+                    output_dir,
+                    expected_new_path: &expected_new_path,
+                    expected_legacy_path: &expected_legacy_path,
+                    expected_media_class,
+                    required_exact_ext,
+                },
+            )
+            .await
             {
                 info!(
-                    "Skipping existing file '{}' (pass --force to overwrite).",
-                    candidate.display()
+                    "Skipping existing file '{}' ({:?}; pass --force to overwrite).",
+                    matched.path.display(),
+                    matched.reason
                 );
                 continue;
             }
@@ -556,22 +617,51 @@ async fn download_single_target(
                 .and_then(select_best_audio)
                 .map(|a| a.preferred_audio_extension())
                 .unwrap_or("m4a");
-            let file_name = build_safe_filename(
-                target.aid,
-                media_title,
+            let fn_ctx = FilenameContext {
+                aid: target.aid,
+                bv_id,
+                up_name,
+                up_id,
+                title: media_title,
+                cid: Some(cid),
                 page,
-                &part,
-                only_one_page,
-                resolved_ext,
-            );
-            let candidate = output_dir.join(&file_name);
-            if tokio::fs::metadata(&candidate)
-                .await
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
+                total_pages,
+                part: &part,
+                ext: resolved_ext,
+            };
+            let rendered_new = build_media_path(params.filename_style, &fn_ctx);
+            let rendered_legacy = if params.filename_style == FilenameStyle::Legacy {
+                rendered_new.clone()
+            } else {
+                build_media_path(FilenameStyle::Legacy, &fn_ctx)
+            };
+            let expected_new_path = output_dir.join(&rendered_new.rel_path);
+            let expected_legacy_path = output_dir.join(&rendered_legacy.rel_path);
+            if let Some(matched) = find_existing_download(
+                shallow_index,
+                muxer,
+                &DownloadSkipQuery {
+                    aid: target.aid,
+                    bv_id,
+                    up_name,
+                    title: media_title,
+                    cid,
+                    page: page as i32,
+                    total_pages,
+                    part: &part,
+                    output_dir,
+                    expected_new_path: &expected_new_path,
+                    expected_legacy_path: &expected_legacy_path,
+                    expected_media_class: MediaClass::Audio,
+                    required_exact_ext: Some(resolved_ext),
+                },
+            )
+            .await
             {
                 info!(
-                    "Skipping existing file '{}' (pass --force to overwrite).",
-                    candidate.display()
+                    "Skipping existing file '{}' ({:?}; pass --force to overwrite).",
+                    matched.path.display(),
+                    matched.reason
                 );
                 continue;
             }
@@ -580,11 +670,13 @@ async fn download_single_target(
         let page_target = PageTarget {
             aid: target.aid,
             bv_id,
+            up_name,
+            up_id,
             title: media_title,
             cid,
             page,
+            total_pages,
             part: &part,
-            only_one_page,
         };
 
         match download_and_mux_page(
@@ -1230,6 +1322,7 @@ mod tests {
         // Combining --all-pages and --page fails with ExitKind::Usage
         let err = download_with_env(
             Some(&db),
+            true,
             Config::default(),
             muxer.clone(),
             BiliClientConfig::default(),
@@ -1253,6 +1346,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         download_with_env(
             Some(&db),
+            true,
             Config::default(),
             muxer,
             BiliClientConfig::default(),
@@ -1313,6 +1407,7 @@ mod tests {
 
         let err = download_with_env(
             None,
+            false,
             Config::default(),
             Arc::new(muxer.clone()),
             test_client_config(addr),
@@ -1409,6 +1504,7 @@ mod tests {
 
         let mut dl_fut = Box::pin(download_with_env(
             None,
+            false,
             Config::default(),
             Arc::new(MockMuxer::succeeding()),
             test_client_config(addr),
@@ -1559,6 +1655,8 @@ mod tests {
             raw: format!("av{aid}"),
         };
 
+        let shallow_idx = ShallowDirIndex::default();
+
         // Non-cancelled media_info error -> Failed
         let outcome = download_single_target(
             &client,
@@ -1571,6 +1669,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             CancellationToken::new(),
         )
@@ -1591,6 +1690,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             cancelled.clone(),
         )
@@ -1609,6 +1709,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             cancelled,
         )
@@ -1634,6 +1735,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             playurl_cancel,
         )
@@ -1660,6 +1762,7 @@ mod tests {
             false,
             false,
             true,
+            &shallow_idx,
             None,
             playurl_auth_cancel,
         )
@@ -1789,6 +1892,7 @@ mod tests {
         let failover_muxer = MockMuxer::succeeding();
         download_with_env(
             Some(&db),
+            true,
             Config::default(),
             Arc::new(failover_muxer.clone()),
             test_client_config(addr2),
@@ -1835,6 +1939,7 @@ mod tests {
         // `--audio-format` without `--sound-only` or `config.sound_only = true` is rejected.
         let err = download_with_env(
             None,
+            false,
             Config::default(),
             muxer.clone(),
             BiliClientConfig::default(),
@@ -1856,6 +1961,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         download_with_env(
             None,
+            false,
             Config {
                 sound_only: Some(true),
                 ..Default::default()
@@ -1877,16 +1983,17 @@ mod tests {
         // Invalid `config.color` fails eagerly with ExitKind::Usage (even if `--color` was explicit).
         let err = download_with_env(
             None,
+            false,
             Config {
                 color: Some("invalid".to_owned()),
                 ..Default::default()
             },
-            muxer,
+            muxer.clone(),
             BiliClientConfig::default(),
             RuntimeOptions {
                 color: ColorChoice::Auto,
                 color_explicit: true,
-                ..base_rt
+                ..base_rt.clone()
             },
             DownloadOptions {
                 targets: vec!["BV1Q541167Qg".to_owned()],
@@ -1897,5 +2004,165 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), ExitKind::Usage);
+
+        // Invalid `config.filename_style` fails eagerly with ExitKind::Usage.
+        let err = download_with_env(
+            None,
+            false,
+            Config {
+                filename_style: Some("invalid-style".to_owned()),
+                ..Default::default()
+            },
+            muxer,
+            BiliClientConfig::default(),
+            base_rt,
+            DownloadOptions {
+                targets: vec!["BV1Q541167Qg".to_owned()],
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ExitKind::Usage);
+    }
+
+    #[tokio::test]
+    async fn download_with_env_respects_in_workspace_default_anonymous_and_multipage_total() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let origin = origin.clone();
+                tokio::spawn(async move {
+                    let Some((path, query, _)) = read_http_req(&mut stream).await else {
+                        return;
+                    };
+                    if let Some(resp) = common_bootstrap_resp(&path) {
+                        write_json_resp(&mut stream, &resp).await;
+                    } else if path == "/x/web-interface/wbi/view" {
+                        let aid = query_i64(&query, "aid").unwrap_or(170_001);
+                        write_json_resp(
+                            &mut stream,
+                            &json!({
+                                "code": 0,
+                                "message": "0",
+                                "data": {
+                                    "aid": aid,
+                                    "bvid": "BV17x411w7KC",
+                                    "title": "教程合集",
+                                    "owner": { "mid": 99, "name": "影视飓风" },
+                                    "pages": [
+                                        { "cid": 1001, "page": 1, "part": "导论", "duration": 60 },
+                                        { "cid": 1002, "page": 2, "part": "实战", "duration": 60 },
+                                        { "cid": 1003, "page": 3, "part": "总结", "duration": 60 }
+                                    ]
+                                }
+                            }),
+                        )
+                        .await;
+                    } else if path == "/x/player/wbi/playurl" {
+                        let avid = query_i64(&query, "avid").unwrap_or(170_001);
+                        let cid = query_i64(&query, "cid").unwrap_or(1002);
+                        write_json_resp(&mut stream, &playurl_dash_json(&origin, avid, cid)).await;
+                    } else if path.starts_with("/cdn/") {
+                        write_bytes_resp(&mut stream, b"mock-stream-bytes").await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = RuntimeOptions {
+            no_progress: true,
+            non_interactive: true,
+            ..Default::default()
+        };
+
+        // 1. Standalone outside workspace (`in_workspace = false`) defaults to `Readable` and uses
+        //    `info.pages.len() == 3` even when downloading only `?p=2`!
+        let out_standalone = tmp.path().join("standalone");
+        let muxer_standalone = MockMuxer::succeeding();
+        download_with_env(
+            None,
+            false,
+            Config::default(),
+            Arc::new(muxer_standalone.clone()),
+            test_client_config(addr),
+            rt.clone(),
+            DownloadOptions {
+                targets: vec!["https://www.bilibili.com/video/BV17x411w7KC/?p=2".to_owned()],
+                output_dir: Some(out_standalone.clone()),
+                anonymous: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(muxer_standalone.requests().len(), 1);
+        assert_eq!(
+            muxer_standalone.requests()[0].output,
+            out_standalone.join("影视飓风 - 教程合集 - P02 实战 [BV17x411w7KC].mp4")
+        );
+
+        // 2. Inside an existing workspace with `--anonymous` (`db = None`, `in_workspace = true`)
+        //    MUST keep workspace `Legacy` default rather than flipping to `Readable`!
+        let out_ws_anon = tmp.path().join("ws_anon");
+        let muxer_ws_anon = MockMuxer::succeeding();
+        download_with_env(
+            None,
+            true,
+            Config::default(),
+            Arc::new(muxer_ws_anon.clone()),
+            test_client_config(addr),
+            rt.clone(),
+            DownloadOptions {
+                targets: vec!["https://www.bilibili.com/video/BV17x411w7KC/?p=2".to_owned()],
+                output_dir: Some(out_ws_anon.clone()),
+                anonymous: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(muxer_ws_anon.requests().len(), 1);
+        assert_eq!(
+            muxer_ws_anon.requests()[0].output,
+            out_ws_anon.join("170001-教程合集(2)-实战.mp4")
+        );
+
+        // 3. Explicit CLI `--style by-up` overrides workspace default and creates `<UP>/` subdir.
+        let out_by_up = tmp.path().join("by_up");
+        let muxer_by_up = MockMuxer::succeeding();
+        download_with_env(
+            None,
+            true,
+            Config::default(),
+            Arc::new(muxer_by_up.clone()),
+            test_client_config(addr),
+            rt,
+            DownloadOptions {
+                targets: vec!["https://www.bilibili.com/video/BV17x411w7KC/?p=2".to_owned()],
+                output_dir: Some(out_by_up.clone()),
+                anonymous: true,
+                filename_style: Some(FilenameStyle::ByUp),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(muxer_by_up.requests().len(), 1);
+        assert_eq!(
+            muxer_by_up.requests()[0].output,
+            out_by_up
+                .join("影视飓风")
+                .join("教程合集 - P02 实战 [BV17x411w7KC].mp4")
+        );
+
+        server.abort();
     }
 }

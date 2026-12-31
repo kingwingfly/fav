@@ -33,6 +33,9 @@ pub struct MuxRequest {
     pub source_video_codec: Option<String>,
     pub source_audio_codec: Option<String>,
     pub metadata_comment: Option<String>,
+    /// When `true`, refuse to overwrite an already-existing file at `output` (publishing
+    /// atomically without replacement and cleaning up the `.part` file on collision).
+    pub no_overwrite: bool,
 }
 
 pub trait Muxer: Send + Sync {
@@ -172,6 +175,10 @@ impl FfmpegMuxer {
             })?;
         }
 
+        if req.no_overwrite {
+            ensure_output_absent(&req.output).await?;
+        }
+
         let part_path = make_part_path(&req.output);
         // Declared first so it drops AFTER `child_guard` kills/reaps ffmpeg.
         let mut part_guard = PartFileGuard::new(part_path.clone());
@@ -204,17 +211,17 @@ impl FfmpegMuxer {
         let stdout_fut = async move {
             match stdout {
                 Some(r) => drain_bounded(r, 0).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
         let stderr_fut = async move {
             match stderr {
                 Some(r) => drain_bounded(r, MAX_STDERR_BYTES).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
 
-        let (status, _, stderr_bytes) =
+        let (status, _, (stderr_bytes, _)) =
             tokio::try_join!(child_guard.wait(), stdout_fut, stderr_fut)
                 .context("Error while running ffmpeg subprocess")?;
 
@@ -239,15 +246,19 @@ impl FfmpegMuxer {
             ));
         }
 
-        tokio::fs::rename(&part_path, &req.output)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to atomically move muxed output '{}' -> '{}'",
-                    part_path.display(),
-                    req.output.display()
-                )
-            })?;
+        if req.no_overwrite {
+            publish_mux_output_no_overwrite(&part_path, &req.output).await?;
+        } else {
+            tokio::fs::rename(&part_path, &req.output)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to atomically move muxed output '{}' -> '{}'",
+                        part_path.display(),
+                        req.output.display()
+                    )
+                })?;
+        }
         part_guard.disarm();
         Ok(())
     }
@@ -282,19 +293,19 @@ impl FfmpegMuxer {
             let stdout_fut = async move {
                 match stdout {
                     Some(r) => drain_bounded(r, MAX_PROBE_STDOUT_BYTES).await,
-                    None => Ok(Vec::new()),
+                    None => Ok((Vec::new(), false)),
                 }
             };
             let stderr_fut = async move {
                 match stderr {
                     Some(r) => drain_bounded(r, MAX_STDERR_BYTES).await,
-                    None => Ok(Vec::new()),
+                    None => Ok((Vec::new(), false)),
                 }
             };
             tokio::try_join!(child_guard.wait(), stdout_fut, stderr_fut)
         };
 
-        let (status, stdout_bytes, stderr_bytes) =
+        let (status, (stdout_bytes, _), (stderr_bytes, _)) =
             tokio::time::timeout(self.probe_timeout, probe_fut)
                 .await
                 .map_err(|_| {
@@ -328,9 +339,202 @@ impl FfmpegMuxer {
     }
 
     async fn run_read_comment_tag(&self, path: &Path) -> Result<Option<String>> {
+        let mut fast_fallback: Option<String> = None;
+        if is_mp4_or_m4a(path) {
+            let owned = path.to_path_buf();
+            if let Ok(Some(tag)) =
+                tokio::task::spawn_blocking(move || read_mp4_comment_tag_fast(&owned)).await
+            {
+                if crate::downloader::parse_comment_tag(&tag).is_some() {
+                    return Ok(Some(tag));
+                }
+                fast_fallback = Some(tag);
+            }
+        }
         let ffprobe = self.ffprobe_path();
-        run_read_comment_tag_with_bin(&ffprobe, path, self.probe_timeout).await
+        match run_read_comment_tag_with_bin(&ffprobe, path, self.probe_timeout).await? {
+            Some(tag) => Ok(Some(tag)),
+            None => Ok(fast_fallback),
+        }
     }
+}
+
+const MAX_MP4_BOX_DEPTH: usize = 8;
+const MAX_MP4_COMMENT_BYTES: usize = 4 * 1024;
+const MAX_MP4_BOXES_VISITED: usize = 512;
+
+fn is_mp4_or_m4a(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4a"))
+}
+
+fn select_comment_line(text: &str) -> Option<String> {
+    let mut first_non_empty: Option<&str> = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if crate::downloader::parse_comment_tag(line).is_some() {
+            return Some(line.to_string());
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(line);
+        }
+    }
+    first_non_empty.map(str::to_string)
+}
+
+/// Select a comment line from bounded `ffprobe` stdout. When `truncated` is `true`, discard the
+/// potentially incomplete trailing line (everything after the last `\n`, or the entire buffer if
+/// no newline was captured) so a mid-tag truncation (`cid=1307` -> `cid=13`) can never parse as a
+/// different CID.
+fn select_comment_line_bounded(stdout_bytes: &[u8], truncated: bool) -> Option<String> {
+    let complete_bytes = if truncated {
+        let last_nl = stdout_bytes.iter().rposition(|&b| b == b'\n')?;
+        &stdout_bytes[..last_nl]
+    } else {
+        stdout_bytes
+    };
+    let stdout_text = String::from_utf8_lossy(complete_bytes);
+    select_comment_line(&stdout_text)
+}
+
+/// Pure-Rust bounded ISO-BMFF box reader extracting `moov -> udta -> meta(4B flags) -> ilst -> ©cmt -> data(8B hdr)`
+/// from `.mp4`/`.m4a` files in ~0.1ms without spawning `ffprobe`.
+/// Returns `None` on missing tag, oversized comment (> 4 KiB), or corrupt/truncated boxes so callers
+/// can safely fall back to `ffprobe`.
+fn read_mp4_comment_tag_fast(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    fn read_box_header(
+        file: &mut std::fs::File,
+        pos: u64,
+        limit: u64,
+    ) -> Option<(u64, u64, [u8; 4])> {
+        let remaining = limit.checked_sub(pos)?;
+        if remaining < 8 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        match size32 {
+            0 => Some((8, limit, kind)),
+            1 => {
+                if remaining < 16 {
+                    return None;
+                }
+                let mut ext = [0u8; 8];
+                file.read_exact(&mut ext).ok()?;
+                let size64 = u64::from_be_bytes(ext);
+                if size64 < 16 {
+                    return None;
+                }
+                let box_end = pos.checked_add(size64)?;
+                if box_end > limit {
+                    return None;
+                }
+                Some((16, box_end, kind))
+            }
+            2..=7 => None,
+            n => {
+                let box_end = pos.checked_add(u64::from(n))?;
+                if box_end > limit {
+                    return None;
+                }
+                Some((8, box_end, kind))
+            }
+        }
+    }
+
+    const TARGET_PATH: [([u8; 4], u64); 5] = [
+        (*b"moov", 0),
+        (*b"udta", 0),
+        (*b"meta", 4), // ISO-BMFF FullBox: 4-byte version + flags
+        (*b"ilst", 0),
+        ([0xA9, b'c', b'm', b't'], 0),
+    ];
+
+    fn scan_container(
+        file: &mut std::fs::File,
+        start: u64,
+        end: u64,
+        step: usize,
+        depth: usize,
+        visited: &mut usize,
+        fallback: &mut Option<String>,
+    ) -> Option<String> {
+        if depth >= MAX_MP4_BOX_DEPTH {
+            return None;
+        }
+        let mut pos = start;
+        while pos < end {
+            if *visited >= MAX_MP4_BOXES_VISITED {
+                return None;
+            }
+            *visited += 1;
+            let Some((hdr_len, box_end, kind)) = read_box_header(file, pos, end) else {
+                break;
+            };
+            if box_end <= pos {
+                break;
+            }
+            let body_start = pos.checked_add(hdr_len)?;
+
+            if step < TARGET_PATH.len() {
+                let (want_kind, skip_bytes) = TARGET_PATH[step];
+                if kind == want_kind
+                    && let Some(child_start) = body_start.checked_add(skip_bytes)
+                    && child_start <= box_end
+                    && let Some(found) = scan_container(
+                        file,
+                        child_start,
+                        box_end,
+                        step + 1,
+                        depth + 1,
+                        visited,
+                        fallback,
+                    )
+                {
+                    return Some(found);
+                }
+            } else if kind == *b"data" {
+                // MP4 ilst `data` atom has an 8-byte header (4-byte type indicator + 4-byte locale).
+                if let Some(text_start) = body_start.checked_add(8)
+                    && text_start < box_end
+                {
+                    let text_len = box_end - text_start;
+                    if text_len <= MAX_MP4_COMMENT_BYTES as u64
+                        && file.seek(SeekFrom::Start(text_start)).is_ok()
+                    {
+                        let mut buf = vec![0u8; text_len as usize];
+                        if file.read_exact(&mut buf).is_ok()
+                            && let Ok(text) = std::str::from_utf8(&buf)
+                            && let Some(selected) = select_comment_line(text)
+                        {
+                            if crate::downloader::parse_comment_tag(&selected).is_some() {
+                                return Some(selected);
+                            }
+                            if fallback.is_none() {
+                                *fallback = Some(selected);
+                            }
+                        }
+                    }
+                }
+            }
+            pos = box_end;
+        }
+        None
+    }
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 8 {
+        return None;
+    }
+    let mut visited = 0usize;
+    let mut fallback = None;
+    scan_container(&mut file, 0, file_len, 0, 0, &mut visited, &mut fallback).or(fallback)
 }
 
 async fn run_read_comment_tag_with_bin(
@@ -366,19 +570,19 @@ async fn run_read_comment_tag_with_bin(
         let stdout_fut = async move {
             match stdout {
                 Some(r) => drain_bounded(r, MAX_PROBE_STDOUT_BYTES).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
         let stderr_fut = async move {
             match stderr {
                 Some(r) => drain_bounded(r, MAX_STDERR_BYTES).await,
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             }
         };
         tokio::try_join!(child_guard.wait(), stdout_fut, stderr_fut)
     };
 
-    let Ok(Ok((status, stdout_bytes, _stderr_bytes))) =
+    let Ok(Ok((status, (stdout_bytes, stdout_truncated), _stderr_bytes))) =
         tokio::time::timeout(timeout, probe_fut).await
     else {
         debug!(
@@ -392,17 +596,7 @@ async fn run_read_comment_tag_with_bin(
         return Ok(None);
     }
 
-    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-    let mut first_non_empty: Option<&str> = None;
-    for line in stdout_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.contains("fav:") {
-            return Ok(Some(line.to_string()));
-        }
-        if first_non_empty.is_none() {
-            first_non_empty = Some(line);
-        }
-    }
-    Ok(first_non_empty.map(str::to_string))
+    Ok(select_comment_line_bounded(&stdout_bytes, stdout_truncated))
 }
 
 impl Muxer for FfmpegMuxer {
@@ -582,6 +776,78 @@ fn make_part_path(output: &Path) -> PathBuf {
     parent.join(format!(".fav-mux-{pid}-{seq}.part"))
 }
 
+fn is_empty_regular_file(meta: &std::fs::Metadata) -> bool {
+    !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() == 0
+}
+
+async fn ensure_output_absent(output: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(output).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if is_empty_regular_file(&meta) => Ok(()),
+        Ok(_) => Err(anyhow!(
+            "Refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+            output.display()
+        )),
+        Err(e) => Err(anyhow!(
+            "Failed inspecting output destination '{}': {e}",
+            output.display()
+        )),
+    }
+}
+
+async fn publish_mux_output_no_overwrite(part_path: &Path, output: &Path) -> Result<()> {
+    match tokio::fs::hard_link(part_path, output).await {
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(part_path).await;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Reconcile/pull treat 0-byte regular files as missing/invalid; allow replacing an
+            // empty non-symlink regular file atomically while refusing non-empty files, dirs,
+            // and all symlinks (even symlinks to 0-byte files).
+            match tokio::fs::symlink_metadata(output).await {
+                Ok(meta) if is_empty_regular_file(&meta) => {
+                    tokio::fs::rename(part_path, output).await.with_context(|| {
+                        format!(
+                            "Failed to atomically replace empty output '{}' -> '{}'",
+                            part_path.display(),
+                            output.display()
+                        )
+                    })
+                }
+                Ok(_) => Err(anyhow!(
+                    "Refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+                    output.display()
+                )),
+                Err(me) => Err(anyhow!(
+                    "Failed inspecting output destination '{}': {me}",
+                    output.display()
+                )),
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            ensure_output_absent(output).await?;
+            tokio::fs::rename(part_path, output).await.with_context(|| {
+                format!(
+                    "Failed to atomically move muxed output '{}' -> '{}'",
+                    part_path.display(),
+                    output.display()
+                )
+            })
+        }
+        Err(e) => Err(anyhow!(
+            "Failed to atomically publish muxed output '{}' -> '{}': {e}",
+            part_path.display(),
+            output.display()
+        )),
+    }
+}
+
 fn uses_faststart(output: &Path) -> bool {
     output
         .extension()
@@ -608,8 +874,9 @@ fn ffmpeg_format_for_output(output: &Path) -> Option<&'static str> {
 async fn drain_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut collected = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 4096];
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -620,9 +887,14 @@ async fn drain_bounded<R: AsyncRead + Unpin>(
             let remaining = limit - collected.len();
             let take = n.min(remaining);
             collected.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
     }
-    Ok(collected)
+    Ok((collected, truncated))
 }
 
 fn stderr_excerpt(stderr: &str) -> String {
@@ -729,11 +1001,8 @@ pub mod test_support {
                 if let Some(msg) = fail {
                     return Err(anyhow!(msg));
                 }
-                if let Some(ref comment) = req.metadata_comment {
-                    comment_tags
-                        .lock()
-                        .unwrap()
-                        .insert(req.output.clone(), comment.clone());
+                if req.no_overwrite {
+                    super::ensure_output_absent(&req.output).await?;
                 }
                 if write_stub {
                     if let Some(parent) = req.output.parent()
@@ -745,7 +1014,48 @@ pub mod test_support {
                         Some(comment) => format!("{MOCK_STUB_PREFIX}{comment}\n").into_bytes(),
                         None => b"mock-mp4".to_vec(),
                     };
-                    tokio::fs::write(&req.output, payload).await?;
+                    if req.no_overwrite {
+                        use tokio::io::AsyncWriteExt as _;
+                        match tokio::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&req.output)
+                            .await
+                        {
+                            Ok(mut f) => {
+                                f.write_all(&payload).await?;
+                                f.flush().await?;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                match tokio::fs::symlink_metadata(&req.output).await {
+                                    Ok(meta) if super::is_empty_regular_file(&meta) => {
+                                        tokio::fs::write(&req.output, &payload).await?;
+                                    }
+                                    Ok(_) => {
+                                        return Err(anyhow!(
+                                            "Refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+                                            req.output.display()
+                                        ));
+                                    }
+                                    Err(me) => {
+                                        return Err(anyhow!(
+                                            "Failed inspecting output destination '{}': {me}",
+                                            req.output.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        tokio::fs::write(&req.output, payload).await?;
+                    }
+                }
+                if let Some(ref comment) = req.metadata_comment {
+                    comment_tags
+                        .lock()
+                        .unwrap()
+                        .insert(req.output.clone(), comment.clone());
                 }
                 Ok(())
             })
@@ -1027,6 +1337,11 @@ mod tests {
             "no leftover .part files after success"
         );
 
+        assert_eq!(
+            read_mp4_comment_tag_fast(&out).as_deref(),
+            Some(comment),
+            "fast MP4 box reader should extract comment directly from real ffmpeg .mp4"
+        );
         let read_back = muxer.read_comment_tag(&out).await.unwrap();
         assert_eq!(read_back.as_deref(), Some(comment));
     }
@@ -1087,6 +1402,7 @@ mod tests {
                     source_video_codec: None,
                     source_audio_codec: src_codec.map(str::to_string),
                     metadata_comment: Some((*tag).to_string()),
+                    ..Default::default()
                 })
                 .await
                 .unwrap_or_else(|e| panic!("audio mux failed for {file_name}: {e:#}"));
@@ -1102,6 +1418,13 @@ mod tests {
                 stream_types.iter().any(|s| s == "audio"),
                 "{file_name} must have an audio stream, got: {stream_types:?}"
             );
+            if file_name.ends_with(".m4a") {
+                assert_eq!(
+                    read_mp4_comment_tag_fast(&out).as_deref(),
+                    Some(*tag),
+                    "fast MP4 box reader should extract comment directly from real ffmpeg {file_name}"
+                );
+            }
             let read_back = muxer.read_comment_tag(&out).await.unwrap();
             assert_eq!(
                 read_back.as_deref(),
@@ -1122,6 +1445,7 @@ mod tests {
                 source_video_codec: None,
                 source_audio_codec: None,
                 metadata_comment: Some(durl_tag.to_string()),
+                ..Default::default()
             })
             .await
             .expect("durl audio extraction should succeed");
@@ -1485,5 +1809,343 @@ mod tests {
         assert!(!contains_pair(&mkv_args, "-tag:v", "hvc1"));
         assert!(!contains_pair(&mkv_args, "-movflags", "+faststart"));
         assert!(contains_pair(&mkv_args, "-f", "matroska"));
+    }
+
+    fn make_mp4_box(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_mp4_box_64(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (16 + payload.len()) as u64;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_moov_with_comment(comment: &str) -> Vec<u8> {
+        let mut data_payload = Vec::new();
+        data_payload.extend_from_slice(&1u32.to_be_bytes()); // UTF-8 type
+        data_payload.extend_from_slice(&0u32.to_be_bytes()); // locale
+        data_payload.extend_from_slice(comment.as_bytes());
+        let data_box = make_mp4_box(*b"data", &data_payload);
+        let cmt_box = make_mp4_box([0xA9, b'c', b'm', b't'], &data_box);
+        let ilst_box = make_mp4_box(*b"ilst", &cmt_box);
+        let mut meta_payload = vec![0u8; 4]; // version + flags
+        meta_payload.extend_from_slice(&ilst_box);
+        let meta_box = make_mp4_box(*b"meta", &meta_payload);
+        let udta_box = make_mp4_box(*b"udta", &meta_box);
+        make_mp4_box(*b"moov", &udta_box)
+    }
+
+    #[test]
+    fn select_comment_line_ignores_casual_fav_prefix_and_picks_real_tag() {
+        assert_eq!(
+            select_comment_line("my fav: clip\nfav:aid=30;cid=3001").as_deref(),
+            Some("fav:aid=30;cid=3001")
+        );
+        assert_eq!(
+            select_comment_line("just a user comment\nsecond line").as_deref(),
+            Some("just a user comment")
+        );
+        assert_eq!(select_comment_line("  \n  "), None);
+    }
+
+    #[tokio::test]
+    async fn drain_bounded_reports_truncation_and_discards_incomplete_trailing_tag() {
+        // 1. Exact-limit payload is NOT truncated.
+        let exact = b"fav:aid=170001;cid=1307\n";
+        let (buf, truncated) = drain_bounded(&exact[..], exact.len()).await.unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            select_comment_line_bounded(&buf, truncated).as_deref(),
+            Some("fav:aid=170001;cid=1307")
+        );
+
+        // 2. Multi-line payload truncated mid-CID on trailing line (`cid=1307` -> `cid=13`):
+        //    must discard the incomplete final line and NEVER parse wrong CID 13!
+        let mut multiline = "user comment line\n".to_owned();
+        multiline.push_str(&"x".repeat(MAX_PROBE_STDOUT_BYTES - multiline.len() - 21));
+        multiline.push('\n');
+        multiline.push_str("fav:aid=170001;cid=1307\n");
+        assert!(multiline.len() > MAX_PROBE_STDOUT_BYTES);
+        let (buf, truncated) = drain_bounded(multiline.as_bytes(), MAX_PROBE_STDOUT_BYTES)
+            .await
+            .unwrap();
+        assert!(truncated);
+        let selected = select_comment_line_bounded(&buf, truncated);
+        assert_eq!(
+            selected
+                .as_deref()
+                .and_then(crate::downloader::parse_comment_tag),
+            None,
+            "mid-CID truncated tag must never parse as a wrong CID (got {selected:?})"
+        );
+
+        // 3. Single-line payload truncated mid-CID with no newline at all -> None.
+        let single_line = format!(
+            "{} fav:aid=170001;cid=1307\n",
+            "p".repeat(MAX_PROBE_STDOUT_BYTES - 22)
+        );
+        let (buf, truncated) = drain_bounded(single_line.as_bytes(), MAX_PROBE_STDOUT_BYTES)
+            .await
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(select_comment_line_bounded(&buf, truncated), None);
+
+        // 4. Complete tag on an earlier line before a truncated trailing line is preserved!
+        let earlier_complete = format!(
+            "fav:aid=170001;cid=1307\n{}",
+            "z".repeat(MAX_PROBE_STDOUT_BYTES)
+        );
+        let (buf, truncated) = drain_bounded(earlier_complete.as_bytes(), MAX_PROBE_STDOUT_BYTES)
+            .await
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(
+            select_comment_line_bounded(&buf, truncated).as_deref(),
+            Some("fav:aid=170001;cid=1307")
+        );
+    }
+
+    #[test]
+    fn read_mp4_comment_tag_fast_handles_faststart_non_faststart_64bit_and_corrupt() {
+        let dir = TempDir::new().unwrap();
+        let ftyp = make_mp4_box(*b"ftyp", b"isom\x00\x00\x02\x00isom");
+        let moov = build_moov_with_comment("my fav: clip\nfav:aid=30;cid=3001");
+        let mdat = make_mp4_box(*b"mdat", &[0xAB; 64]);
+
+        // 1. Faststart MP4 (moov before mdat)
+        let faststart_path = dir.path().join("faststart.mp4");
+        let mut fast_bytes = Vec::new();
+        fast_bytes.extend_from_slice(&ftyp);
+        fast_bytes.extend_from_slice(&moov);
+        fast_bytes.extend_from_slice(&mdat);
+        std::fs::write(&faststart_path, &fast_bytes).unwrap();
+        assert_eq!(
+            read_mp4_comment_tag_fast(&faststart_path).as_deref(),
+            Some("fav:aid=30;cid=3001")
+        );
+
+        // 2. Non-faststart MP4 (moov after 64-bit extended mdat, and moov with size=0 to EOF)
+        let non_fast_path = dir.path().join("non_faststart.m4a");
+        let mdat64 = make_mp4_box_64(*b"mdat", &[0xCD; 128]);
+        let mut moov_eof = moov.clone();
+        moov_eof[0..4].copy_from_slice(&0u32.to_be_bytes()); // size == 0 -> extends to EOF
+        let mut non_fast_bytes = Vec::new();
+        non_fast_bytes.extend_from_slice(&ftyp);
+        non_fast_bytes.extend_from_slice(&mdat64);
+        non_fast_bytes.extend_from_slice(&moov_eof);
+        std::fs::write(&non_fast_path, &non_fast_bytes).unwrap();
+        assert_eq!(
+            read_mp4_comment_tag_fast(&non_fast_path).as_deref(),
+            Some("fav:aid=30;cid=3001")
+        );
+
+        // 3. Corrupt 64-bit box (size < 16), truncated box, and invalid small box safely return None
+        for (name, bytes) in [
+            ("empty.mp4", vec![]),
+            ("tiny.mp4", vec![0, 0, 0, 4, b'm', b'o', b'o', b'v']),
+            (
+                "bad64.mp4",
+                vec![0, 0, 0, 1, b'm', b'd', b'a', b't', 0, 0, 0, 0, 0, 0, 0, 12],
+            ),
+            ("truncated.mp4", fast_bytes[..ftyp.len() + 12].to_vec()),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(
+                read_mp4_comment_tag_fast(&p),
+                None,
+                "corrupt MP4 '{name}' must return None safely"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_no_overwrite_refuses_existing_output_and_cleans_part_while_force_overwrites() {
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join("protected.mp4");
+        std::fs::write(&existing, b"EXISTING_PROTECTED_CONTENT").unwrap();
+
+        // 1. MockMuxer respects `no_overwrite = true` without touching file or comment_tags.
+        let mock =
+            test_support::MockMuxer::succeeding().with_comment_tag(&existing, "fav:aid=1;cid=101");
+        let err = mock
+            .mux(MuxRequest {
+                video: Some(dir.path().join("v.part")),
+                audio: None,
+                output: existing.clone(),
+                metadata_comment: Some("fav:aid=1;cid=202".to_owned()),
+                no_overwrite: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Refusing to overwrite"),
+            "unexpected MockMuxer error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"EXISTING_PROTECTED_CONTENT"
+        );
+        assert_eq!(
+            mock.read_comment_tag(&existing).await.unwrap().as_deref(),
+            Some("fav:aid=1;cid=101")
+        );
+
+        // With `no_overwrite = false` (`--force`), MockMuxer overwrites cleanly.
+        mock.mux(MuxRequest {
+            video: Some(dir.path().join("v.part")),
+            audio: None,
+            output: existing.clone(),
+            metadata_comment: Some("fav:aid=1;cid=202".to_owned()),
+            no_overwrite: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.read_comment_tag(&existing).await.unwrap().as_deref(),
+            Some("fav:aid=1;cid=202")
+        );
+
+        // 2. Atomic helper `publish_mux_output_no_overwrite` refuses existing destination and leaves
+        //    existing content untouched.
+        let part = dir.path().join(".fav-mux-test.part");
+        let target = dir.path().join("atomic_target.mp4");
+        std::fs::write(&part, b"NEW_MUXED_DATA").unwrap();
+        std::fs::write(&target, b"OLD_DATA").unwrap();
+        let pub_err = publish_mux_output_no_overwrite(&part, &target)
+            .await
+            .unwrap_err();
+        assert!(pub_err.to_string().contains("Refusing to overwrite"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD_DATA");
+        // Succeeds cleanly when target does not exist and removes `.part`.
+        let fresh = dir.path().join("atomic_fresh.mp4");
+        publish_mux_output_no_overwrite(&part, &fresh)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"NEW_MUXED_DATA");
+        assert!(!part.exists());
+
+        // 2b. 0-byte empty regular file IS replaceable under `no_overwrite = true` (since
+        //     reconcile/pull treat 0-byte files as missing), whereas a symlink to a 0-byte file
+        //     MUST STILL be refused!
+        let empty_mock = dir.path().join("empty_mock.mp4");
+        std::fs::write(&empty_mock, b"").unwrap();
+        mock.mux(MuxRequest {
+            video: Some(dir.path().join("v.part")),
+            audio: None,
+            output: empty_mock.clone(),
+            metadata_comment: Some("fav:aid=1;cid=303".to_owned()),
+            no_overwrite: true,
+            ..Default::default()
+        })
+        .await
+        .expect("0-byte regular file must be replaceable under no_overwrite");
+        assert!(std::fs::metadata(&empty_mock).unwrap().len() > 0);
+
+        let part2 = dir.path().join(".fav-mux-empty.part");
+        let empty_atomic = dir.path().join("empty_atomic.mp4");
+        std::fs::write(&part2, b"REPLACED_EMPTY").unwrap();
+        std::fs::write(&empty_atomic, b"").unwrap();
+        publish_mux_output_no_overwrite(&part2, &empty_atomic)
+            .await
+            .expect("publish_mux_output_no_overwrite must replace 0-byte regular file");
+        assert_eq!(std::fs::read(&empty_atomic).unwrap(), b"REPLACED_EMPTY");
+        assert!(!part2.exists());
+
+        #[cfg(unix)]
+        {
+            let zero_target = dir.path().join("zero_target.mp4");
+            std::fs::write(&zero_target, b"").unwrap();
+            let zero_link = dir.path().join("zero_link.mp4");
+            std::os::unix::fs::symlink(&zero_target, &zero_link).unwrap();
+
+            let sym_mock_err = mock
+                .mux(MuxRequest {
+                    video: Some(dir.path().join("v.part")),
+                    audio: None,
+                    output: zero_link.clone(),
+                    no_overwrite: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(sym_mock_err.to_string().contains("Refusing to overwrite"));
+
+            let part3 = dir.path().join(".fav-mux-sym.part");
+            std::fs::write(&part3, b"SHOULD_NOT_WRITE").unwrap();
+            let sym_pub_err = publish_mux_output_no_overwrite(&part3, &zero_link)
+                .await
+                .unwrap_err();
+            assert!(sym_pub_err.to_string().contains("Refusing to overwrite"));
+            assert_eq!(std::fs::read(&zero_target).unwrap(), b"");
+            let _ = std::fs::remove_file(&part3);
+        }
+
+        // 3. Real FfmpegMuxer (when ffmpeg is available): refuses existing destination with
+        //    `no_overwrite = true`, replaces 0-byte regular files, cleans up `.part`, and
+        //    overwrites non-empty files when `no_overwrite = false`.
+        if has_ffmpeg().await
+            && let Some((vid, aud, _)) = generate_synthetic_streams(dir.path()).await
+        {
+            let real_empty = dir.path().join("real_empty.mp4");
+            std::fs::write(&real_empty, b"").unwrap();
+            let muxer = FfmpegMuxer::new(None);
+            muxer
+                .mux(MuxRequest {
+                    video: Some(vid.clone()),
+                    audio: Some(aud.clone()),
+                    output: real_empty.clone(),
+                    metadata_comment: Some("fav:aid=170001;cid=279786".to_owned()),
+                    no_overwrite: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("real FfmpegMuxer must replace 0-byte regular file under no_overwrite");
+            assert!(std::fs::metadata(&real_empty).unwrap().len() > 0);
+            assert!(list_part_files(dir.path()).is_empty());
+
+            let real_out = dir.path().join("real_protected.mp4");
+            std::fs::write(&real_out, b"KEEP_ME_REAL").unwrap();
+            let err = muxer
+                .mux(MuxRequest {
+                    video: Some(vid.clone()),
+                    audio: Some(aud.clone()),
+                    output: real_out.clone(),
+                    metadata_comment: Some("fav:aid=170001;cid=279786".to_owned()),
+                    no_overwrite: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Refusing to overwrite"));
+            assert_eq!(std::fs::read(&real_out).unwrap(), b"KEEP_ME_REAL");
+            assert!(list_part_files(dir.path()).is_empty());
+
+            muxer
+                .mux(MuxRequest {
+                    video: Some(vid),
+                    audio: Some(aud),
+                    output: real_out.clone(),
+                    metadata_comment: Some("fav:aid=170001;cid=279786".to_owned()),
+                    no_overwrite: false,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_ne!(std::fs::read(&real_out).unwrap(), b"KEEP_ME_REAL");
+            assert!(list_part_files(dir.path()).is_empty());
+        }
     }
 }

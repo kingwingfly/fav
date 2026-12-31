@@ -11,10 +11,14 @@ use tracing::info;
 
 use crate::{
     api::{BiliClient, BiliClientConfig},
-    config::{Config, Workspace, WorkspaceLock, WorkspaceSource, user_data_dir},
+    config::{
+        Config, Workspace, WorkspaceLock, WorkspaceSource, global_config_path,
+        init_default_workspace_config, user_data_dir,
+    },
     db::Db,
     error::AppResult,
     muxer::{FfmpegMuxer, Muxer},
+    naming::FilenameStyle,
     state::{AudioFormat, VideoClarity, VideoCodec},
     table::ColorChoice,
 };
@@ -90,8 +94,19 @@ impl AppContext {
     /// Open (or create when `create_if_missing` is `true`) a workspace in read-write mode,
     /// acquiring the exclusive `.fav/fav.lock`, enforcing `0700`/`0600` permissions, and running migrations.
     pub async fn open_read_write(
+        runtime: RuntimeOptions,
+        create_if_missing: bool,
+    ) -> AppResult<Self> {
+        Self::open_read_write_with_init_style(runtime, create_if_missing, None).await
+    }
+
+    /// Open (or create when `create_if_missing` is `true`) a workspace in read-write mode,
+    /// optionally writing an initial `filename_style` into `.fav/config.toml` for fresh workspaces
+    /// (or explicit `fav init --style` invocations).
+    pub async fn open_read_write_with_init_style(
         mut runtime: RuntimeOptions,
         create_if_missing: bool,
+        init_style: Option<FilenameStyle>,
     ) -> AppResult<Self> {
         let (workspace, source) = if create_if_missing {
             Workspace::discover_or_init_with_source(runtime.explicit_dir.as_deref())?
@@ -119,17 +134,36 @@ impl AppContext {
             }
         }
 
-        let config = Config::load(Some(&workspace))?;
+        // Validate existing global/local configs BEFORE taking lock or mutating workspace files.
+        let mut config = Config::load(Some(&workspace))?;
         apply_config_defaults(&mut runtime, &config)?;
 
         let lock = workspace.acquire_lock()?;
         workspace.ensure_dirs()?;
+
+        // Check whether `.fav/fav.db` existed prior to opening so fresh workspaces pin
+        // `filename_style = "readable"` while existing upgraded workspaces stay on `legacy`.
+        let was_new = !workspace.exists();
 
         let db = if create_if_missing {
             Db::open_or_create(&workspace.db_path()).await?
         } else {
             Db::open_existing(&workspace.db_path(), false).await?
         };
+
+        // Only write `.fav/config.toml` after DB open/create succeeds so a failed DB init leaves
+        // no stray config file behind.
+        if create_if_missing
+            && (init_style.is_some() || was_new)
+            && init_default_workspace_config(
+                &workspace,
+                init_style,
+                global_config_path().as_deref(),
+            )?
+        {
+            config = Config::load(Some(&workspace))?;
+            apply_config_defaults(&mut runtime, &config)?;
+        }
 
         let muxer: Arc<dyn Muxer> = Arc::new(FfmpegMuxer::new(config.ffmpeg_path.clone()));
         let multi_progress = build_multi_progress(&runtime);
@@ -243,6 +277,13 @@ impl AppContext {
         self.config.resolved_tmp_dir(&self.workspace)
     }
 
+    /// Effective filename preset (`--style` -> config `filename_style` -> `Legacy` in workspace).
+    pub fn effective_filename_style(&self, override_style: Option<FilenameStyle>) -> FilenameStyle {
+        override_style
+            .or_else(|| self.config.parsed_filename_style().ok().flatten())
+            .unwrap_or(FilenameStyle::Legacy)
+    }
+
     /// Whether interactive progress bars should render to stderr.
     pub fn progress_enabled(&self) -> bool {
         !self.runtime.quiet && !self.runtime.no_progress && Term::stderr().is_term()
@@ -262,6 +303,7 @@ fn apply_config_defaults(runtime: &mut RuntimeOptions, config: &Config) -> AppRe
     let _ = config.parsed_clarity()?;
     let _ = config.parsed_codec()?;
     let _ = config.parsed_audio_format()?;
+    let _ = config.parsed_filename_style()?;
     let cfg_color = config.parsed_color()?;
 
     if config.no_progress == Some(true) {
@@ -431,6 +473,13 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "filename_style",
+                Config {
+                    filename_style: Some("invalid-preset".to_owned()),
+                    ..Default::default()
+                },
+            ),
         ] {
             let mut rt = RuntimeOptions::default();
             let err = apply_config_defaults(&mut rt, &cfg)
@@ -474,5 +523,80 @@ mod tests {
         };
         let err = apply_config_defaults(&mut rt_explicit, &bad_cfg).unwrap_err();
         assert_eq!(err.kind(), ExitKind::Usage);
+    }
+
+    #[tokio::test]
+    async fn open_read_write_with_init_style_and_existing_workspace_default() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Explicit `--style by-up` on fresh init pins `by-up` in `.fav/config.toml`.
+        let ws_new = tmp.path().join("new_ws");
+        let rt_new = RuntimeOptions {
+            explicit_dir: Some(ws_new.clone()),
+            no_progress: true,
+            non_interactive: true,
+            ..Default::default()
+        };
+        let ctx_new = AppContext::open_read_write_with_init_style(
+            rt_new.clone(),
+            true,
+            Some(FilenameStyle::ByUp),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx_new.effective_filename_style(None), FilenameStyle::ByUp);
+        assert_eq!(
+            ctx_new.effective_filename_style(Some(FilenameStyle::Legacy)),
+            FilenameStyle::Legacy
+        );
+        drop(ctx_new);
+
+        // Pre-existing v1.x workspace (has `.fav/fav.db`, no `.fav/config.toml`) opened via
+        // `open_read_write(..., true)` must NOT write `.fav/config.toml`.
+        let ws_old = tmp.path().join("old_ws");
+        let old = Workspace::new(ws_old.clone());
+        old.ensure_dirs().unwrap();
+        let _db = Db::open_or_create(&old.db_path()).await.unwrap();
+        drop(_db);
+        assert!(!old.config_path().exists());
+
+        let rt_old = RuntimeOptions {
+            explicit_dir: Some(ws_old),
+            no_progress: true,
+            non_interactive: true,
+            ..Default::default()
+        };
+        let ctx_old = AppContext::open_read_write(rt_old, true).await.unwrap();
+        assert!(
+            !ctx_old.workspace.config_path().exists(),
+            "existing workspace must not have .fav/config.toml created automatically"
+        );
+        drop(ctx_old);
+
+        // If DB open/create fails (e.g. a directory occupies `.fav/fav.db`), `.fav/config.toml`
+        // must NOT be written beforehand.
+        let ws_broken = tmp.path().join("broken_ws");
+        let broken = Workspace::new(ws_broken.clone());
+        broken.ensure_dirs().unwrap();
+        std::fs::create_dir_all(broken.db_path()).unwrap();
+        let rt_broken = RuntimeOptions {
+            explicit_dir: Some(ws_broken),
+            no_progress: true,
+            non_interactive: true,
+            ..Default::default()
+        };
+        assert!(
+            AppContext::open_read_write_with_init_style(
+                rt_broken,
+                true,
+                Some(FilenameStyle::ByUp),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            !broken.config_path().exists(),
+            "failed DB open must not leave a newly created .fav/config.toml behind"
+        );
     }
 }

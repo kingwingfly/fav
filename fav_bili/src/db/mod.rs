@@ -33,6 +33,7 @@ pub use account::AccountFilter;
 pub use media::{
     MediaFilter, MediaResetFilter, MediaSort, PruneReport, PullFilter, StatusSummary, TopUpStat,
 };
+pub use media_up::PrimaryUp;
 pub use set::SetFilter;
 pub use up::UpFilter;
 
@@ -460,6 +461,7 @@ mod tests {
             id: 200,
             up_id: 50,
             from_up_feed: false,
+            is_owner: false,
         }])
         .await
         .unwrap();
@@ -562,11 +564,13 @@ mod tests {
                 id: 1,
                 up_id: 9,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 2,
                 up_id: 9,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -833,21 +837,25 @@ mod tests {
                 id: 3,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 4,
                 up_id: 101,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 6,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 8,
                 up_id: 300,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -1325,6 +1333,7 @@ mod tests {
             id: 200,
             up_id: 10,
             from_up_feed: false,
+            is_owner: false,
         }])
         .await
         .unwrap();
@@ -1338,16 +1347,19 @@ mod tests {
                 id: 200,
                 up_id: 10,
                 from_up_feed: true,
+                is_owner: false,
             },
             media_up::Model {
                 id: 201,
                 up_id: 10,
                 from_up_feed: true,
+                is_owner: false,
             },
             media_up::Model {
                 id: 202,
                 up_id: 10,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -1362,11 +1374,13 @@ mod tests {
                 id: 200,
                 up_id: 10,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 201,
                 up_id: 10,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -1375,8 +1389,8 @@ mod tests {
         feed_ids_after.sort_unstable();
         assert_eq!(feed_ids_after, vec![100, 200, 201, 202]);
 
-        // Verify Migration #4 down/up roundtrip cleanly drops and re-adds from_up_feed.
-        Migrator::down(db.conn(), Some(1)).await.unwrap();
+        // Verify Migration #4/#5 down/up roundtrip cleanly drops and re-adds columns.
+        Migrator::down(db.conn(), Some(2)).await.unwrap();
         Migrator::up(db.conn(), None).await.unwrap();
         db.check_integrity().await.unwrap();
         let mut feed_ids_roundtrip = db.get_up_feed_media_ids(10).await.unwrap();
@@ -1771,21 +1785,25 @@ mod tests {
                 id: 1,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 2,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 3,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 5,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -2043,16 +2061,19 @@ mod tests {
                 id: 4,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 6,
                 up_id: 100,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 7,
                 up_id: 200,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -2148,5 +2169,315 @@ mod tests {
             db.get_media(6).await.unwrap().state,
             MediaState::Downloading.as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn migration_5_backfills_single_up_owner_and_primary_ups_ranking() {
+        let mut opts = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        opts = opts.disable_statement_logging();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+
+        // Apply migrations #1..#4 to simulate a v1.4.0 database before Migration #5.
+        Migrator::up(&conn, Some(4)).await.unwrap();
+        for sql in [
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (10, 'SoloUP', 'Active', 1);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (20, 'GuestA', 'Inactive', 0);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (30, 'RealOwner', 'Inactive', 0);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (40, 'up_40', 'Inactive', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (100, 'BV1solo0000001', 'Solo', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (200, 'BV1coll0000002', 'Collab', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (300, 'BV1seas0000003', 'Season', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (100, 10, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 20, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 30, 0);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (300, 40, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (300, 30, 0);"#,
+        ] {
+            conn.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+                .await
+                .unwrap();
+        }
+
+        // Apply Migration #5.
+        Migrator::up(&conn, None).await.unwrap();
+        let db = Db { conn };
+        db.check_integrity().await.unwrap();
+
+        // Single-UP media 100 was backfilled to is_owner = 1; multi-UP medias 200/300 stayed 0.
+        let is_owner_100: i64 = db
+            .conn()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT is_owner FROM media_up WHERE id = 100 AND up_id = 10;",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(is_owner_100, 1);
+
+        let is_owner_200_20: i64 = db
+            .conn()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT is_owner FROM media_up WHERE id = 200 AND up_id = 20;",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(is_owner_200_20, 0);
+
+        // Before owner upgrade:
+        // - media 200: GuestA (from_up_feed=1) beats RealOwner (from_up_feed=0)
+        // - media 300: RealOwner (non-placeholder) beats synthetic `up_40` even though `up_40` has from_up_feed=1!
+        let before = db
+            .primary_ups_for_media_ids(&[100, 200, 300])
+            .await
+            .unwrap();
+        assert_eq!(before.get(&100), Some(&(10, "SoloUP".to_owned())));
+        assert_eq!(before.get(&200), Some(&(20, "GuestA".to_owned())));
+        assert_eq!(before.get(&300), Some(&(30, "RealOwner".to_owned())));
+
+        // Upgrade (200, 30) via `upsert_owner_media_ups` -> RealOwner (is_owner=1) beats GuestA!
+        // Also upgrade (100, 10) and verify `from_up_feed = 1` is preserved (NOT downgraded to 0)!
+        db.upsert_owner_media_ups([
+            media_up::Model {
+                id: 200,
+                up_id: 30,
+                from_up_feed: false,
+                is_owner: false, // enforced true by upsert_owner_media_ups
+            },
+            media_up::Model {
+                id: 200,
+                up_id: 30,
+                from_up_feed: false,
+                is_owner: true,
+            },
+            media_up::Model {
+                id: 100,
+                up_id: 10,
+                from_up_feed: false,
+                is_owner: true,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let after = db
+            .primary_ups_for_media_ids(&[100, 200, 300])
+            .await
+            .unwrap();
+        assert_eq!(after.get(&200), Some(&(30, "RealOwner".to_owned())));
+        assert_eq!(db.get_up_feed_media_ids(10).await.unwrap(), vec![100]);
+
+        // Migration #5 down/up roundtrip succeeds cleanly.
+        Migrator::down(db.conn(), Some(1)).await.unwrap();
+        Migrator::up(db.conn(), None).await.unwrap();
+        db.check_integrity().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_5_is_idempotent_after_interrupted_ddl_upgrade() {
+        let mut opts = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        opts = opts.disable_statement_logging();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+
+        // Apply migrations #1..#4, seed rows, then simulate a crash right after ALTER TABLE
+        // added `is_owner` (before backfill or recording migration #5 in `seaql_migrations`).
+        Migrator::up(&conn, Some(4)).await.unwrap();
+        for sql in [
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (10, 'SoloUP', 'Active', 1);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (20, 'CollabA', 'Inactive', 0);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (30, 'CollabB', 'Inactive', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (100, 'BV1solo0000100', 'Solo', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (200, 'BV1coll0000200', 'Collab', 'Video', 'Pending', 0);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (100, 10, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 20, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 30, 0);"#,
+            r#"ALTER TABLE media_up ADD COLUMN is_owner boolean NOT NULL DEFAULT FALSE;"#,
+        ] {
+            conn.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+                .await
+                .unwrap();
+        }
+
+        // Resuming `Migrator::up` must NOT fail with `duplicate column name: is_owner`.
+        Migrator::up(&conn, None).await.unwrap();
+        let db = Db { conn };
+        db.check_integrity().await.unwrap();
+
+        let infos = db
+            .primary_up_infos_for_media_ids(&[100, 200])
+            .await
+            .unwrap();
+        assert_eq!(
+            infos.get(&100),
+            Some(&PrimaryUp {
+                up_id: 10,
+                name: "SoloUP".to_owned(),
+                is_owner: true,
+            })
+        );
+        assert_eq!(
+            infos.get(&200),
+            Some(&PrimaryUp {
+                up_id: 20,
+                name: "CollabA".to_owned(),
+                is_owner: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_v4_database_without_is_owner_resolves_primary_ups_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join(".fav/fav.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        // Build a v4 schema database on disk (only migrations #1..#4, NO `media_up.is_owner`).
+        let mut opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT);
+        opts = opts.disable_statement_logging();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+        Migrator::up(&conn, Some(4)).await.unwrap();
+        for sql in [
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (10, 'FeedUp', 'Active', 1);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (20, 'OtherUp', 'Inactive', 0);"#,
+            r#"INSERT INTO "up" (up_id, name, state, sync_complete) VALUES (30, 'up_30', 'Inactive', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (100, 'BV1v4test00100', 'V4Media', 'Video', 'Completed', 0);"#,
+            r#"INSERT INTO media (id, bv_id, title, type, state, retry_count) VALUES (200, 'BV1v4test00200', 'V4Placeholder', 'Video', 'Completed', 0);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (100, 10, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (100, 20, 0);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 30, 1);"#,
+            r#"INSERT INTO media_up (id, up_id, from_up_feed) VALUES (200, 20, 0);"#,
+        ] {
+            conn.execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+                .await
+                .unwrap();
+        }
+        drop(conn);
+
+        // Open read-only without running migrations (as `fav doctor` / `fav rename --dry-run` do).
+        let ro = Db::open_existing(&db_path, true).await.unwrap();
+        let infos = ro
+            .primary_up_infos_for_media_ids(&[100, 200])
+            .await
+            .unwrap();
+        assert_eq!(
+            infos.get(&100),
+            Some(&PrimaryUp {
+                up_id: 10,
+                name: "FeedUp".to_owned(),
+                is_owner: false,
+            })
+        );
+        assert_eq!(
+            infos.get(&200),
+            Some(&PrimaryUp {
+                up_id: 20,
+                name: "OtherUp".to_owned(),
+                is_owner: false,
+            })
+        );
+        let pairs = ro.primary_ups_for_media_ids(&[100, 200]).await.unwrap();
+        assert_eq!(pairs.get(&100), Some(&(10, "FeedUp".to_owned())));
+        assert_eq!(pairs.get(&200), Some(&(20, "OtherUp".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn upsert_owner_media_ups_demotes_stale_owner_while_preserving_from_up_feed() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.upsert_ups([
+            sample_up(10, "StaleGuest", UpState::Active),
+            sample_up(30, "TrueOwner", UpState::Inactive),
+        ])
+        .await
+        .unwrap();
+        db.upsert_medias([sample_media(100, MediaState::Completed)])
+            .await
+            .unwrap();
+
+        // Simulate a migrated single-UP collaborator promoted to `is_owner = true` with `from_up_feed = true`.
+        db.upsert_owner_media_ups([media_up::Model {
+            id: 100,
+            up_id: 10,
+            from_up_feed: true,
+            is_owner: true,
+        }])
+        .await
+        .unwrap();
+        assert_eq!(
+            db.primary_up_infos_for_media_ids(&[100])
+                .await
+                .unwrap()
+                .get(&100),
+            Some(&PrimaryUp {
+                up_id: 10,
+                name: "StaleGuest".to_owned(),
+                is_owner: true,
+            })
+        );
+
+        // Authoritative `/view` identifies UP 30 as true owner -> must demote UP 10's `is_owner`
+        // to `false` while preserving UP 10's `from_up_feed = true` link!
+        db.upsert_owner_media_ups([media_up::Model {
+            id: 100,
+            up_id: 30,
+            from_up_feed: false,
+            is_owner: true,
+        }])
+        .await
+        .unwrap();
+
+        let primary = db.primary_up_infos_for_media_ids(&[100]).await.unwrap();
+        assert_eq!(
+            primary.get(&100),
+            Some(&PrimaryUp {
+                up_id: 30,
+                name: "TrueOwner".to_owned(),
+                is_owner: true,
+            })
+        );
+        // UP 10 feed membership preserved, but `is_owner` demoted to 0!
+        assert_eq!(db.get_up_feed_media_ids(10).await.unwrap(), vec![100]);
+        let stale_owner_flag: i64 = db
+            .conn()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT is_owner FROM media_up WHERE id = 100 AND up_id = 10;",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(stale_owner_flag, 0);
     }
 }

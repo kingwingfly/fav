@@ -29,6 +29,10 @@ use crate::{
         list::{ListKind, ListOptions, list},
         media::{MediaResetOptions, reset as media_reset, skip as media_skip},
         pull::{PullOptions, pull},
+        rename::{
+            ConflictPolicy, RenameOptions, SubdirPolicy, ensure_rename_execution_mode,
+            rename as rename_action,
+        },
         schedule::{ScheduleTarget, schedule_named},
         status::status,
         sync::{SyncOptions, sync},
@@ -37,6 +41,7 @@ use crate::{
     context::{AppContext, RuntimeOptions},
     db::Db,
     error::{AppError, AppResult},
+    naming::FilenameStyle,
     state::{AudioFormat, VideoClarity, VideoCodec},
     table::{ColorChoice, OutputFormat, should_color, write_stdout_all, write_stdout_line},
     version::VERSION,
@@ -413,6 +418,16 @@ fn pull_flags(include_shared_scope: bool) -> Vec<Arg> {
             .long("recheck")
             .help("Recheck disk for missing/renamed Completed files and re-download missing ones")
             .action(ArgAction::SetTrue),
+        Arg::new("deep")
+            .long("deep")
+            .help("Disable Layer 4 container-tag probe cap during --recheck (implies --recheck)")
+            .action(ArgAction::SetTrue),
+        Arg::new("style")
+            .long("style")
+            .visible_alias("filename-style")
+            .value_name("STYLE")
+            .help("Output filename preset (legacy, readable, by-up)")
+            .value_parser(value_parser!(FilenameStyle)),
     ]);
     args
 }
@@ -475,7 +490,14 @@ pub fn build_command() -> Command {
                 .action(ArgAction::SetTrue),
         ])
         .subcommands([
-            Command::new("init").about("Initialize a fav workspace in the target directory"),
+            Command::new("init")
+                .about("Initialize a fav workspace in the target directory")
+                .args([Arg::new("style")
+                    .long("style")
+                    .visible_alias("filename-style")
+                    .value_name("STYLE")
+                    .help("Initial workspace filename preset to record in .fav/config.toml (default: readable)")
+                    .value_parser(value_parser!(FilenameStyle))]),
             Command::new("auth")
                 .about("Authenticate and manage Bilibili accounts")
                 .arg_required_else_help(true)
@@ -856,7 +878,121 @@ pub fn build_command() -> Command {
                         .long("ignore-errors")
                         .help("Exit 0 even if some downloads fail")
                         .action(ArgAction::SetTrue),
+                    Arg::new("style")
+                        .long("style")
+                        .visible_alias("filename-style")
+                        .value_name("STYLE")
+                        .help("Output filename preset (legacy, readable, by-up)")
+                        .value_parser(value_parser!(FilenameStyle)),
                 ]),
+            Command::new("rename")
+                .about("Safely rename downloaded media files to match a filename preset [alias: mv, migrate]")
+                .aliases(["mv", "migrate"])
+                .args({
+                    let mut args = vec![
+                        Arg::new("targets")
+                            .help("Specific BVID(s), avID(s), numeric AID(s), or URL(s) to rename")
+                            .action(ArgAction::Append),
+                        Arg::new("media")
+                            .long("media")
+                            .value_name("ID")
+                            .help("Restrict rename to specific media ID(s) (repeatable; merges with positional targets)")
+                            .action(ArgAction::Append),
+                        Arg::new("set")
+                            .long("set")
+                            .value_name("ID")
+                            .help("Restrict rename to medias belonging to specific set ID(s)")
+                            .value_parser(value_parser!(i64))
+                            .action(ArgAction::Append),
+                        Arg::new("up")
+                            .long("up")
+                            .value_name("ID")
+                            .help("Restrict rename to medias published by specific UP ID(s)")
+                            .value_parser(value_parser!(i64))
+                            .action(ArgAction::Append),
+                        Arg::new("all")
+                            .long("all")
+                            .visible_alias("include-inactive")
+                            .help("Include completed medias in inactive sets/UPs")
+                            .action(ArgAction::SetTrue),
+                        Arg::new("to")
+                            .long("to")
+                            .visible_alias("style")
+                            .alias("filename-style")
+                            .value_name("STYLE")
+                            .help("Target filename preset (legacy, readable, by-up); defaults to workspace/global filename_style")
+                            .value_parser(value_parser!(FilenameStyle)),
+                        Arg::new("save-config")
+                            .long("save-config")
+                            .help("Persist the target filename_style into <workspace>/.fav/config.toml after applying")
+                            .action(ArgAction::SetTrue),
+                        Arg::new("on-conflict")
+                            .long("on-conflict")
+                            .value_name("POLICY")
+                            .help("Behavior when a destination path collides")
+                            .value_parser(value_parser!(ConflictPolicy))
+                            .default_value("skip"),
+                        Arg::new("subdirs")
+                            .long("subdirs")
+                            .value_name("POLICY")
+                            .help("How to handle existing custom subdirectories (auto, preserve, flatten)")
+                            .value_parser(value_parser!(SubdirPolicy))
+                            .default_value("auto"),
+                        Arg::new("recheck")
+                            .long("recheck")
+                            .help("Pre-reconcile relocated/legacy files on disk before renaming (default: enabled)")
+                            .action(ArgAction::SetTrue)
+                            .conflicts_with("no-recheck"),
+                        Arg::new("no-recheck")
+                            .long("no-recheck")
+                            .help("Only trust recorded DB paths (Layer 1); skip disk scan / relocation matching")
+                            .action(ArgAction::SetTrue)
+                            .conflicts_with("deep"),
+                        Arg::new("deep")
+                            .long("deep")
+                            .help("Disable Layer 4 container-tag probe cap during pre-reconcile")
+                            .action(ArgAction::SetTrue),
+                        Arg::new("fetch-missing-meta")
+                            .long("fetch-missing-meta")
+                            .help("Fetch missing UP names and legacy v1.x page metadata from Bilibili API")
+                            .action(ArgAction::SetTrue),
+                        Arg::new("no-prune-empty-dirs")
+                            .long("no-prune-empty-dirs")
+                            .help("Keep empty subdirectories vacated by cross-directory moves")
+                            .action(ArgAction::SetTrue),
+                        Arg::new("output")
+                            .long("output")
+                            .short('o')
+                            .visible_alias("output-dir")
+                            .value_name("DIR")
+                            .help("Output directory containing downloaded media files")
+                            .value_parser(value_parser!(PathBuf)),
+                        Arg::new("dry-run")
+                            .long("dry-run")
+                            .short('n')
+                            .help("Preview planned renames without acquiring workspace lock or modifying disk/DB")
+                            .action(ArgAction::SetTrue)
+                            .conflicts_with("apply"),
+                        Arg::new("apply")
+                            .long("apply")
+                            .short('y')
+                            .visible_alias("yes")
+                            .help("Execute renames on disk and update database without interactive confirmation")
+                            .action(ArgAction::SetTrue)
+                            .conflicts_with("dry-run"),
+                        Arg::new("ignore-errors")
+                            .long("ignore-errors")
+                            .help("Exit 0 even if some items are skipped or fail")
+                            .action(ArgAction::SetTrue),
+                        Arg::new("wide")
+                            .long("wide")
+                            .alias("no-truncate")
+                            .help("Do not truncate paths in table output")
+                            .action(ArgAction::SetTrue),
+                    ];
+                    args.extend(format_args());
+                    args
+                }),
             Command::new("like")
                 .about("Like (or unlike) Bilibili medias by BVID/AID/URL, set, or stdin")
                 .args([
@@ -922,6 +1058,10 @@ pub fn build_command() -> Command {
                             .value_name("DIR")
                             .help("Output directory to inspect for disk sync checks")
                             .value_parser(value_parser!(PathBuf)),
+                        Arg::new("deep")
+                            .long("deep")
+                            .help("Disable Layer 4 container-tag probe cap during disk_sync reconciliation")
+                            .action(ArgAction::SetTrue),
                     ]);
                     args
                 }),
@@ -1162,6 +1302,8 @@ fn parse_pull_options(matches: &ArgMatches, include_targets: bool) -> AppResult<
         clarity: matches.get_one::<VideoClarity>("clarity").copied(),
         codec: matches.get_one::<VideoCodec>("codec").copied(),
         recheck: matches.get_flag("recheck"),
+        deep: matches.get_flag("deep"),
+        filename_style: matches.get_one::<FilenameStyle>("style").copied(),
         dry_run: matches.get_flag("dry-run"),
         ignore_errors: matches.get_flag("ignore-errors"),
     })
@@ -1198,7 +1340,39 @@ fn parse_download_options(matches: &ArgMatches) -> AppResult<DownloadOptions> {
         anonymous: matches.get_flag("anonymous"),
         dry_run: matches.get_flag("dry-run"),
         ignore_errors: matches.get_flag("ignore-errors"),
+        filename_style: matches.get_one::<FilenameStyle>("style").copied(),
     })
+}
+
+fn parse_rename_options(matches: &ArgMatches) -> RenameOptions {
+    let mut targets = collect_strings(matches, "targets");
+    targets.extend(collect_strings(matches, "media"));
+    RenameOptions {
+        targets,
+        set_ids: collect_i64s(matches, "set"),
+        up_ids: collect_i64s(matches, "up"),
+        include_inactive: matches.get_flag("all"),
+        style: matches.get_one::<FilenameStyle>("to").copied(),
+        save_config: matches.get_flag("save-config"),
+        on_conflict: matches
+            .get_one::<ConflictPolicy>("on-conflict")
+            .copied()
+            .unwrap_or_default(),
+        subdirs: matches
+            .get_one::<SubdirPolicy>("subdirs")
+            .copied()
+            .unwrap_or_default(),
+        recheck: !matches.get_flag("no-recheck"),
+        deep: matches.get_flag("deep"),
+        fetch_missing_meta: matches.get_flag("fetch-missing-meta"),
+        prune_empty_dirs: !matches.get_flag("no-prune-empty-dirs"),
+        output_dir: matches.get_one::<PathBuf>("output").cloned(),
+        dry_run: matches.get_flag("dry-run"),
+        apply: matches.get_flag("apply"),
+        ignore_errors: matches.get_flag("ignore-errors"),
+        format: resolve_format(matches),
+        wide: matches.get_flag("wide"),
+    }
 }
 
 fn sanitize_shell_fn_ident(bin_name: &str) -> String {
@@ -1218,9 +1392,9 @@ fn sanitize_shell_fn_ident(bin_name: &str) -> String {
     out
 }
 
-const VALUE_TAKING_FLAGS_SH: &str = "-C|--dir|--color|--format|--state|--search|--sort|--limit|--type|--kind|--set|--up|--account|-j|--jobs|-o|--output|--limit-rate|--clarity|--quality|--codec|--audio-format|--page|--top|--target|--interval|--name|--bin|--bin-name|--file";
+const VALUE_TAKING_FLAGS_SH: &str = "-C|--dir|--color|--format|--state|--search|--sort|--limit|--type|--kind|--set|--up|--account|-j|--jobs|-o|--output|--limit-rate|--clarity|--quality|--codec|--audio-format|--page|--top|--target|--interval|--name|--bin|--bin-name|--file|--style|--filename-style|--to|--media|--on-conflict|--subdirs|--output-dir";
 
-const VALUE_TAKING_FLAGS_FISH: &str = "-C --dir --color --format --state --search --sort --limit --type --kind --set --up --account -j --jobs -o --output --limit-rate --clarity --quality --codec --audio-format --page --top --target --interval --name --bin --bin-name --file";
+const VALUE_TAKING_FLAGS_FISH: &str = "-C --dir --color --format --state --search --sort --limit --type --kind --set --up --account -j --jobs -o --output --limit-rate --clarity --quality --codec --audio-format --page --top --target --interval --name --bin --bin-name --file --style --filename-style --to --media --on-conflict --subdirs --output-dir";
 
 fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String {
     let fn_ident = sanitize_shell_fn_ident(bin_name);
@@ -1316,7 +1490,7 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
                          end\n\
                      case medias\n\
                          switch $sub1\n\
-                             case pull p like\n\
+                             case pull p like rename mv migrate\n\
                                  return 0\n\
                              case media\n\
                                  switch $sub2\n\
@@ -1334,117 +1508,125 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
              complete -c {bin_name} -n '__fish_{fn_ident}_subcmd_is medias' -f -a '(__fish_{fn_ident}_complete medias)'\n\
              complete -c {bin_name} -l set -r -f -a '(__fish_{fn_ident}_complete sets)'\n\
              complete -c {bin_name} -l up -r -f -a '(__fish_{fn_ident}_complete ups)'\n\
-             complete -c {bin_name} -l account -r -f -a '(__fish_{fn_ident}_complete accounts)'\n"
+             complete -c {bin_name} -l account -r -f -a '(__fish_{fn_ident}_complete accounts)'\n\
+             complete -c {bin_name} -l media -r -f -a '(__fish_{fn_ident}_complete medias)'\n"
         ),
-        CompletionShell::Bash => format!(
-            "\n# Dynamic workspace DB completions via `{bin_name} __complete`\n\
-             _{fn_ident}_dynamic_candidates() {{\n\
-                 local kind=\"$1\" cur=\"$2\"\n\
-                 shift 2\n\
-                 COMPREPLY=( $(compgen -W \"$({bin_name} \"$@\" __complete \"$kind\" \"$cur\" 2>/dev/null | cut -f1)\" -- \"$cur\") )\n\
-             }}\n\
-             \n\
-             _{fn_ident}_with_dynamic() {{\n\
-                 local cur prev\n\
-                 cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
-                 prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
-                 if [[ \"${{cur}}\" == -* ]]; then\n\
-                     _{fn_ident} \"$@\"\n\
-                     return $?\n\
-                 fi\n\
-                 local -a dir_args=()\n\
-                 local k=1 kw\n\
-                 while [[ $k -lt ${{#COMP_WORDS[@]}} ]]; do\n\
-                     kw=\"${{COMP_WORDS[$k]}}\"\n\
-                     if [[ $k -ne $COMP_CWORD ]]; then\n\
-                         case \"$kw\" in\n\
-                             -C|--dir)\n\
-                                 if (( k + 1 < ${{#COMP_WORDS[@]}} )) && [[ $((k + 1)) -ne $COMP_CWORD ]]; then\n\
-                                     dir_args=(-C \"${{COMP_WORDS[$((k + 1))]}}\")\n\
-                                 fi\n\
-                                 ((k += 2))\n\
-                                 continue\n\
-                                 ;;\n\
-                             --dir=*)\n\
-                                 dir_args=(-C \"${{kw#--dir=}}\")\n\
-                                 ;;\n\
-                         esac\n\
-                     fi\n\
-                     ((k += 1))\n\
-                 done\n\
-                 case \"${{prev}}\" in\n\
-                     --set)\n\
-                         _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     --up)\n\
-                         _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     --account)\n\
-                         _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     {VALUE_TAKING_FLAGS_SH})\n\
-                         _{fn_ident} \"$@\"\n\
+        CompletionShell::Bash => {
+            let alias_wrapper = bash_alias_wrapper_fn(bin_name);
+            format!(
+                "\n# Dynamic workspace DB completions via `{bin_name} __complete`\n\
+                 _{fn_ident}_dynamic_candidates() {{\n\
+                     local kind=\"$1\" cur=\"$2\"\n\
+                     shift 2\n\
+                     COMPREPLY=( $(compgen -W \"$({bin_name} \"$@\" __complete \"$kind\" \"$cur\" 2>/dev/null | cut -f1)\" -- \"$cur\") )\n\
+                 }}\n\
+                 {alias_wrapper}\n\
+                 _{fn_ident}_with_dynamic() {{\n\
+                     local cur prev\n\
+                     cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+                     prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
+                     if [[ \"${{cur}}\" == -* ]]; then\n\
+                         _{fn_ident}_call_static \"$@\"\n\
                          return $?\n\
-                         ;;\n\
-                 esac\n\
-                 local sub1=\"\" sub2=\"\" i=1 w\n\
-                 while [[ $i -lt $COMP_CWORD ]]; do\n\
-                     w=\"${{COMP_WORDS[$i]}}\"\n\
-                     case \"$w\" in\n\
-                         {VALUE_TAKING_FLAGS_SH})\n\
-                             ((i += 2))\n\
-                             continue\n\
+                     fi\n\
+                     local -a dir_args=()\n\
+                     local k=1 kw\n\
+                     while [[ $k -lt ${{#COMP_WORDS[@]}} ]]; do\n\
+                         kw=\"${{COMP_WORDS[$k]}}\"\n\
+                         if [[ $k -ne $COMP_CWORD ]]; then\n\
+                             case \"$kw\" in\n\
+                                 -C|--dir)\n\
+                                     if (( k + 1 < ${{#COMP_WORDS[@]}} )) && [[ $((k + 1)) -ne $COMP_CWORD ]]; then\n\
+                                         dir_args=(-C \"${{COMP_WORDS[$((k + 1))]}}\")\n\
+                                     fi\n\
+                                     ((k += 2))\n\
+                                     continue\n\
+                                     ;;\n\
+                                 --dir=*)\n\
+                                     dir_args=(-C \"${{kw#--dir=}}\")\n\
+                                     ;;\n\
+                             esac\n\
+                         fi\n\
+                         ((k += 1))\n\
+                     done\n\
+                     case \"${{prev}}\" in\n\
+                         --set)\n\
+                             _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
                              ;;\n\
-                         -*)\n\
-                             ((i += 1))\n\
-                             continue\n\
+                         --up)\n\
+                             _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         --account)\n\
+                             _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         --media)\n\
+                             _{fn_ident}_dynamic_candidates medias \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         {VALUE_TAKING_FLAGS_SH})\n\
+                             _{fn_ident}_call_static \"$@\"\n\
+                             return $?\n\
                              ;;\n\
                      esac\n\
-                     if [[ -z \"$sub1\" ]]; then\n\
-                         sub1=\"$w\"\n\
-                     elif [[ -z \"$sub2\" ]]; then\n\
-                         sub2=\"$w\"\n\
-                     fi\n\
-                     ((i += 1))\n\
-                 done\n\
-                 case \"${{sub1}}:${{sub2}}\" in\n\
-                     activate:set|activate:s|activate:list|activate:collection|activate:l|activate:c|\\\n\
-                     active:set|active:s|active:list|active:collection|active:l|active:c|\\\n\
-                     a:set|a:s|a:list|a:collection|a:l|a:c|\\\n\
-                     deactivate:set|deactivate:s|deactivate:list|deactivate:collection|deactivate:l|deactivate:c|\\\n\
-                     deactive:set|deactive:s|deactive:list|deactive:collection|deactive:l|deactive:c|\\\n\
-                     d:set|d:s|d:list|d:collection|d:l|d:c)\n\
-                         _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     activate:up|activate:upper|activate:u|active:up|active:upper|active:u|a:up|a:upper|a:u|\\\n\
-                     deactivate:up|deactivate:upper|deactivate:u|deactive:up|deactive:upper|deactive:u|d:up|d:upper|d:u)\n\
-                         _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     activate:account|activate:a|active:account|active:a|a:account|a:a|\\\n\
-                     deactivate:account|deactivate:a|deactive:account|deactive:a|d:account|d:a|\\\n\
-                     auth:logout|auth:check)\n\
-                         _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                     pull:*|p:*|like:*|media:reset|media:skip)\n\
-                         _{fn_ident}_dynamic_candidates medias \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
-                         return 0\n\
-                         ;;\n\
-                 esac\n\
-                 _{fn_ident} \"$@\"\n\
-             }}\n\
-             \n\
-             if [[ \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]}}\" -ge 4 || \"${{BASH_VERSINFO[0]}}\" -gt 4 ]]; then\n\
-                 complete -F _{fn_ident}_with_dynamic -o nosort -o bashdefault -o default {bin_name}\n\
-             else\n\
-                 complete -F _{fn_ident}_with_dynamic -o bashdefault -o default {bin_name}\n\
-             fi\n"
-        ),
+                     local sub1=\"\" sub2=\"\" i=1 w\n\
+                     while [[ $i -lt $COMP_CWORD ]]; do\n\
+                         w=\"${{COMP_WORDS[$i]}}\"\n\
+                         case \"$w\" in\n\
+                             {VALUE_TAKING_FLAGS_SH})\n\
+                                 ((i += 2))\n\
+                                 continue\n\
+                                 ;;\n\
+                             -*)\n\
+                                 ((i += 1))\n\
+                                 continue\n\
+                                 ;;\n\
+                         esac\n\
+                         if [[ -z \"$sub1\" ]]; then\n\
+                             sub1=\"$w\"\n\
+                         elif [[ -z \"$sub2\" ]]; then\n\
+                             sub2=\"$w\"\n\
+                         fi\n\
+                         ((i += 1))\n\
+                     done\n\
+                     case \"${{sub1}}:${{sub2}}\" in\n\
+                         activate:set|activate:s|activate:list|activate:collection|activate:l|activate:c|\\\n\
+                         active:set|active:s|active:list|active:collection|active:l|active:c|\\\n\
+                         a:set|a:s|a:list|a:collection|a:l|a:c|\\\n\
+                         deactivate:set|deactivate:s|deactivate:list|deactivate:collection|deactivate:l|deactivate:c|\\\n\
+                         deactive:set|deactive:s|deactive:list|deactive:collection|deactive:l|deactive:c|\\\n\
+                         d:set|d:s|d:list|d:collection|d:l|d:c)\n\
+                             _{fn_ident}_dynamic_candidates sets \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         activate:up|activate:upper|activate:u|active:up|active:upper|active:u|a:up|a:upper|a:u|\\\n\
+                         deactivate:up|deactivate:upper|deactivate:u|deactive:up|deactive:upper|deactive:u|d:up|d:upper|d:u)\n\
+                             _{fn_ident}_dynamic_candidates ups \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         activate:account|activate:a|active:account|active:a|a:account|a:a|\\\n\
+                         deactivate:account|deactivate:a|deactive:account|deactive:a|d:account|d:a|\\\n\
+                         auth:logout|auth:check)\n\
+                             _{fn_ident}_dynamic_candidates accounts \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                         pull:*|p:*|like:*|rename:*|mv:*|migrate:*|media:reset|media:skip)\n\
+                             _{fn_ident}_dynamic_candidates medias \"${{cur}}\" ${{dir_args[@]+\"${{dir_args[@]}}\"}}\n\
+                             return 0\n\
+                             ;;\n\
+                     esac\n\
+                     _{fn_ident}_call_static \"$@\"\n\
+                 }}\n\
+                 \n\
+                 if [[ \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]}}\" -ge 4 || \"${{BASH_VERSINFO[0]}}\" -gt 4 ]]; then\n\
+                     complete -F _{fn_ident}_with_dynamic -o nosort -o bashdefault -o default {bin_name}\n\
+                 else\n\
+                     complete -F _{fn_ident}_with_dynamic -o bashdefault -o default {bin_name}\n\
+                 fi\n"
+            )
+        }
         CompletionShell::Zsh => format!(
             "\n# Dynamic workspace DB completions via `{bin_name} __complete`\n\
              _{fn_ident}_complete_db() {{\n\
@@ -1504,6 +1686,10 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
                          _{fn_ident}_complete_db accounts \"$cur\" \"${{dir_args[@]}}\"\n\
                          return $?\n\
                          ;;\n\
+                     --media)\n\
+                         _{fn_ident}_complete_db medias \"$cur\" \"${{dir_args[@]}}\"\n\
+                         return $?\n\
+                         ;;\n\
                      {VALUE_TAKING_FLAGS_SH})\n\
                          _{fn_ident} \"$@\"\n\
                          return $?\n\
@@ -1550,7 +1736,7 @@ fn dynamic_completion_snippet(shell: CompletionShell, bin_name: &str) -> String 
                          _{fn_ident}_complete_db accounts \"$cur\" \"${{dir_args[@]}}\"\n\
                          return $?\n\
                          ;;\n\
-                     pull:*|p:*|like:*|media:reset|media:skip)\n\
+                     pull:*|p:*|like:*|rename:*|mv:*|migrate:*|media:reset|media:skip)\n\
                          _{fn_ident}_complete_db medias \"$cur\" \"${{dir_args[@]}}\"\n\
                          return $?\n\
                          ;;\n\
@@ -1631,13 +1817,16 @@ Register-ArgumentCompleter -Native -CommandName '__PS_BIN__' -ScriptBlock ({
         '-C', '--dir', '--color', '--format', '--state', '--search', '--sort', '--limit',
         '--type', '--kind', '--set', '--up', '--account', '-j', '--jobs', '-o', '--output',
         '--limit-rate', '--clarity', '--quality', '--codec', '--audio-format', '--page',
-        '--top', '--target', '--interval', '--name', '--bin', '--bin-name', '--file'
+        '--top', '--target', '--interval', '--name', '--bin', '--bin-name', '--file',
+        '--style', '--filename-style', '--to', '--media', '--on-conflict', '--subdirs',
+        '--output-dir'
     )
 
     switch ($prev) {
         '--set'     { $kind = 'sets' }
         '--up'      { $kind = 'ups' }
         '--account' { $kind = 'accounts' }
+        '--media'   { $kind = 'medias' }
         default {
             if ($valueOpts -contains $prev) {
                 return (__FALLBACK_CALL__)
@@ -1686,7 +1875,7 @@ Register-ArgumentCompleter -Native -CommandName '__PS_BIN__' -ScriptBlock ({
                 'deactivate:account', 'deactivate:a', 'deactive:account', 'deactive:a', 'd:account', 'd:a',
                 'auth:logout', 'auth:check'
             ) } { $kind = 'accounts'; break }
-            { $_ -like 'pull:*' -or $_ -like 'p:*' -or $_ -like 'like:*' -or $_ -eq 'media:reset' -or $_ -eq 'media:skip' } {
+            { $_ -like 'pull:*' -or $_ -like 'p:*' -or $_ -like 'like:*' -or $_ -like 'rename:*' -or $_ -like 'mv:*' -or $_ -like 'migrate:*' -or $_ -eq 'media:reset' -or $_ -eq 'media:skip' } {
                 $kind = 'medias'; break
             }
         }
@@ -1803,6 +1992,8 @@ fn wire_nushell_dynamic_completers(script: &str, bin_name: &str) -> String {
                 completer_kind = Some("ups");
             } else if trimmed.starts_with("--account:") || trimmed.starts_with("--account ") {
                 completer_kind = Some("accounts");
+            } else if trimmed.starts_with("--media:") || trimmed.starts_with("--media ") {
+                completer_kind = Some("medias");
             } else if trimmed.starts_with("...targets")
                 || trimmed.starts_with("targets")
                 || trimmed.starts_with("...account_id")
@@ -1814,7 +2005,8 @@ fn wire_nushell_dynamic_completers(script: &str, bin_name: &str) -> String {
                     "activate account" | "deactivate account" | "auth logout" | "auth check" => {
                         Some("accounts")
                     }
-                    "pull" | "like" | "media reset" | "media skip" => Some("medias"),
+                    "pull" | "like" | "rename" | "mv" | "migrate" | "media reset"
+                    | "media skip" => Some("medias"),
                     _ => None,
                 };
             }
@@ -1838,6 +2030,98 @@ fn wire_nushell_dynamic_completers(script: &str, bin_name: &str) -> String {
     out
 }
 
+/// Emit `export extern` definitions for the hidden `mv` and `migrate` aliases of `rename`
+/// mirroring the exact signature of `export extern "{bin_name} rename" [...]` (F35).
+fn emit_nushell_rename_alias_externs(script: &str, bin_name: &str) -> String {
+    let target_cmd = format!("{bin_name} rename");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut capturing_indent: Option<String> = None;
+    let mut captured_body: Vec<String> = Vec::new();
+
+    for line in script.lines() {
+        let trimmed = line.trim();
+        out_lines.push(line.to_owned());
+
+        if let Some(indent) = capturing_indent.as_deref() {
+            captured_body.push(line.to_owned());
+            if trimmed == "]" {
+                for alias in ["mv", "migrate"] {
+                    out_lines.push(String::new());
+                    out_lines.push(format!("{indent}# Alias for `{bin_name} rename`"));
+                    out_lines.push(format!("{indent}export extern \"{bin_name} {alias}\" ["));
+                    out_lines.extend(captured_body.iter().cloned());
+                }
+                capturing_indent = None;
+                captured_body.clear();
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("export extern ")
+            && let Some(cmd_part) = rest.strip_suffix('[')
+            && cmd_part.trim().trim_matches('"') == target_cmd
+        {
+            let indent_len = line.len() - line.trim_start().len();
+            capturing_indent = Some(line[..indent_len].to_owned());
+            captured_body.clear();
+        }
+    }
+
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Lightweight Bash alias-normalization wrapper (`mv`/`migrate` -> `rename`) used by BOTH
+/// static and dynamic Bash completions so Clap's static `_<bin>` handler resolves rename flags
+/// and value completions under hidden aliases (F35, P2-19).
+fn bash_alias_wrapper_fn(bin_name: &str) -> String {
+    let fn_ident = sanitize_shell_fn_ident(bin_name);
+    format!(
+        "\n# Normalize hidden `rename` aliases (`mv`/`migrate`) for Bash completions\n\
+         _{fn_ident}_call_static() {{\n\
+             local -a orig_words=(\"${{COMP_WORDS[@]}}\")\n\
+             local sub_idx=1 w\n\
+             while [[ $sub_idx -lt $COMP_CWORD ]]; do\n\
+                 w=\"${{COMP_WORDS[$sub_idx]}}\"\n\
+                 case \"$w\" in\n\
+                     -C|--dir|--color)\n\
+                         ((sub_idx += 2))\n\
+                         continue\n\
+                         ;;\n\
+                     -*)\n\
+                         ((sub_idx += 1))\n\
+                         continue\n\
+                         ;;\n\
+                     *)\n\
+                         if [[ \"$w\" == \"mv\" || \"$w\" == \"migrate\" ]]; then\n\
+                             COMP_WORDS[$sub_idx]=\"rename\"\n\
+                         fi\n\
+                         break\n\
+                         ;;\n\
+                 esac\n\
+             done\n\
+             _{fn_ident} \"$@\"\n\
+             local rc=$?\n\
+             COMP_WORDS=(\"${{orig_words[@]}}\")\n\
+             return $rc\n\
+         }}\n"
+    )
+}
+
+fn bash_static_alias_snippet(bin_name: &str) -> String {
+    let fn_ident = sanitize_shell_fn_ident(bin_name);
+    format!(
+        "{}\n\
+         if [[ \"${{BASH_VERSINFO[0]}}\" -eq 4 && \"${{BASH_VERSINFO[1]}}\" -ge 4 || \"${{BASH_VERSINFO[0]}}\" -gt 4 ]]; then\n\
+             complete -F _{fn_ident}_call_static -o nosort -o bashdefault -o default {bin_name}\n\
+         else\n\
+             complete -F _{fn_ident}_call_static -o bashdefault -o default {bin_name}\n\
+         fi\n",
+        bash_alias_wrapper_fn(bin_name)
+    )
+}
+
 pub fn generate_completion_script(
     cmd: &mut Command,
     shell: CompletionShell,
@@ -1858,7 +2142,14 @@ pub fn generate_completion_script(
         }
     }
     let mut script = String::from_utf8(buf).unwrap_or_default();
-    if !static_only {
+    if shell == CompletionShell::Nushell {
+        script = emit_nushell_rename_alias_externs(&script, bin_name);
+    }
+    if static_only {
+        if shell == CompletionShell::Bash {
+            script.push_str(&bash_static_alias_snippet(bin_name));
+        }
+    } else {
         match shell {
             CompletionShell::Zsh => {
                 let fn_ident = sanitize_shell_fn_ident(bin_name);
@@ -2035,12 +2326,15 @@ async fn dispatch(cmd: &mut Command, matches: ArgMatches) -> AppResult<()> {
     init_tracing(&runtime);
 
     match matches.subcommand() {
-        Some(("init", _)) => {
-            let ctx = AppContext::open_read_write(runtime, true).await?;
+        Some(("init", sub)) => {
+            let init_style = sub.get_one::<FilenameStyle>("style").copied();
+            let ctx =
+                AppContext::open_read_write_with_init_style(runtime, true, init_style).await?;
             info!(
-                "Initialized fav workspace at '{}' (db: '{}').",
+                "Initialized fav workspace at '{}' (db: '{}', filename_style: {}).",
                 ctx.workspace.root().display(),
-                ctx.workspace.db_path().display()
+                ctx.workspace.db_path().display(),
+                ctx.effective_filename_style(None),
             );
             ctx.hint("Run `fav auth login` or `fav auth usecookies --stdin` to add an account.");
             Ok(())
@@ -2279,6 +2573,17 @@ async fn dispatch(cmd: &mut Command, matches: ArgMatches) -> AppResult<()> {
             let opts = parse_download_options(sub)?;
             download(runtime, opts).await
         }
+        Some(("rename", sub)) => {
+            let opts = parse_rename_options(sub);
+            ensure_rename_execution_mode(&opts, runtime.non_interactive)?;
+            let ctx = if opts.dry_run {
+                AppContext::open_read_only(runtime).await?
+            } else {
+                AppContext::open_read_write(runtime, false).await?
+            };
+            let _guard = ProgressSlotGuard::install(ctx.multi_progress.clone());
+            rename_action(&ctx, opts).await
+        }
         Some(("like", sub)) => {
             let raw_targets = collect_strings(sub, "targets");
             let mut read_stdin = sub.get_flag("stdin");
@@ -2320,6 +2625,7 @@ async fn dispatch(cmd: &mut Command, matches: ArgMatches) -> AppResult<()> {
                     format: resolve_format(sub),
                     offline: sub.get_flag("offline"),
                     output_dir: sub.get_one::<PathBuf>("output").cloned(),
+                    deep: sub.get_flag("deep"),
                 },
             )
             .await
@@ -3075,6 +3381,387 @@ mod tests {
             let err = resolve_subcommand_format(cfg_m, child_m)
                 .expect_err(&format!("expected conflict error for {args:?}"));
             assert_eq!(err.kind(), ExitKind::Usage);
+        }
+    }
+
+    #[test]
+    fn style_flag_parses_across_init_pull_sync_and_download_and_updates_completions() {
+        for (argv, expected) in [
+            (
+                vec!["fav", "init", "--style", "legacy"],
+                FilenameStyle::Legacy,
+            ),
+            (
+                vec!["fav", "init", "--filename-style", "by-up"],
+                FilenameStyle::ByUp,
+            ),
+            (
+                vec!["fav", "pull", "--style", "readable"],
+                FilenameStyle::Readable,
+            ),
+            (
+                vec!["fav", "pull", "--filename-style", "up-dir"],
+                FilenameStyle::ByUp,
+            ),
+            (vec!["fav", "sync", "--style", "by_up"], FilenameStyle::ByUp),
+            (
+                vec!["fav", "download", "--style", "readable", "BV17x411w7KC"],
+                FilenameStyle::Readable,
+            ),
+            (
+                vec!["fav", "dl", "--filename-style", "up_dir", "BV17x411w7KC"],
+                FilenameStyle::ByUp,
+            ),
+        ] {
+            let m = build_command().try_get_matches_from(argv.clone()).unwrap();
+            let (_, sub) = m.subcommand().unwrap();
+            assert_eq!(
+                sub.get_one::<FilenameStyle>("style").copied(),
+                Some(expected),
+                "argv={argv:?}"
+            );
+        }
+
+        // Dynamic completion scripts must list `--style` and `--filename-style` as value-taking flags.
+        let mut cmd = build_command();
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Zsh,
+            CompletionShell::Fish,
+            CompletionShell::PowerShell,
+        ] {
+            let script = generate_completion_script(&mut cmd, shell, "fav", false);
+            assert!(
+                script.contains("--style"),
+                "missing --style in {shell:?} completion"
+            );
+            assert!(
+                script.contains("--filename-style"),
+                "missing --filename-style in {shell:?} completion"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_flag_parses_on_doctor_pull_and_sync() {
+        let doc_m = build_command()
+            .try_get_matches_from(["fav", "doctor", "--offline", "--deep"])
+            .unwrap();
+        assert!(doc_m.subcommand_matches("doctor").unwrap().get_flag("deep"));
+
+        let pull_m = build_command()
+            .try_get_matches_from(["fav", "pull", "--recheck", "--deep"])
+            .unwrap();
+        let pull_opts =
+            parse_pull_options(pull_m.subcommand_matches("pull").unwrap(), true).unwrap();
+        assert!(pull_opts.recheck);
+        assert!(pull_opts.deep);
+
+        let sync_m = build_command()
+            .try_get_matches_from(["fav", "sync", "--deep"])
+            .unwrap();
+        let sync_opts =
+            parse_pull_options(sync_m.subcommand_matches("sync").unwrap(), false).unwrap();
+        assert!(sync_opts.deep);
+    }
+
+    #[test]
+    fn rename_subcommand_aliases_flags_conflicts_and_dynamic_completions() {
+        // Canonical `rename` + full flag matrix (including `--media` merged with positional targets)
+        let m = build_command()
+            .try_get_matches_from([
+                "fav",
+                "rename",
+                "BV17x411w7KC",
+                "--media",
+                "BV1Q541167Qg",
+                "--set",
+                "10",
+                "--up",
+                "100",
+                "--all",
+                "--to",
+                "by-up",
+                "--save-config",
+                "--on-conflict",
+                "suffix",
+                "--subdirs",
+                "flatten",
+                "--recheck",
+                "--deep",
+                "--fetch-missing-meta",
+                "--no-prune-empty-dirs",
+                "--output-dir",
+                "./videos",
+                "--apply",
+                "--ignore-errors",
+                "--wide",
+                "--json",
+            ])
+            .unwrap();
+        assert_eq!(m.subcommand_name(), Some("rename"));
+        let opts = parse_rename_options(m.subcommand_matches("rename").unwrap());
+        assert_eq!(opts.targets, vec!["BV17x411w7KC", "BV1Q541167Qg"]);
+        assert_eq!(opts.set_ids, vec![10]);
+        assert_eq!(opts.up_ids, vec![100]);
+        assert!(opts.include_inactive);
+        assert_eq!(opts.style, Some(FilenameStyle::ByUp));
+        assert!(opts.save_config);
+        assert_eq!(opts.on_conflict, ConflictPolicy::Suffix);
+        assert_eq!(opts.subdirs, SubdirPolicy::Flatten);
+        assert!(opts.recheck);
+        assert!(opts.deep);
+        assert!(opts.fetch_missing_meta);
+        assert!(!opts.prune_empty_dirs);
+        assert_eq!(opts.output_dir, Some(PathBuf::from("./videos")));
+        assert!(!opts.dry_run);
+        assert!(opts.apply);
+        assert!(opts.ignore_errors);
+        assert!(opts.wide);
+        assert_eq!(opts.format, OutputFormat::Json);
+
+        // Aliases: `mv`, `migrate`, `--style`, `--include-inactive`, `-y`/`--yes`, `-n`/`--dry-run`, `--no-recheck`
+        let mv_m = build_command()
+            .try_get_matches_from([
+                "fav",
+                "mv",
+                "--style",
+                "readable",
+                "--include-inactive",
+                "--no-recheck",
+                "-n",
+                "--format",
+                "jsonl",
+            ])
+            .unwrap();
+        assert_eq!(mv_m.subcommand_name(), Some("rename"));
+        let mv_opts = parse_rename_options(mv_m.subcommand_matches("rename").unwrap());
+        assert_eq!(mv_opts.style, Some(FilenameStyle::Readable));
+        assert!(mv_opts.include_inactive);
+        assert!(!mv_opts.recheck);
+        assert!(mv_opts.dry_run);
+        assert_eq!(mv_opts.format, OutputFormat::Jsonl);
+
+        let mig_m = build_command()
+            .try_get_matches_from(["fav", "migrate", "--yes", "--on-conflict", "fail"])
+            .unwrap();
+        assert_eq!(mig_m.subcommand_name(), Some("rename"));
+        let mig_opts = parse_rename_options(mig_m.subcommand_matches("rename").unwrap());
+        assert!(mig_opts.apply);
+        assert_eq!(mig_opts.on_conflict, ConflictPolicy::Fail);
+        assert!(mig_opts.recheck);
+        assert!(mig_opts.prune_empty_dirs);
+
+        // Conflicts
+        for args in [
+            vec!["fav", "rename", "--dry-run", "--apply"],
+            vec!["fav", "rename", "-n", "-y"],
+            vec!["fav", "rename", "--recheck", "--no-recheck"],
+            vec!["fav", "rename", "--no-recheck", "--deep"],
+            vec!["fav", "rename", "--json", "--format", "tsv"],
+        ] {
+            let err = build_command()
+                .try_get_matches_from(args.clone())
+                .expect_err(&format!("expected conflict for {args:?}"));
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "args={args:?}, err={err}"
+            );
+        }
+
+        // Dynamic completions across all 5 dynamic shells
+        let mut cmd = build_command();
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Zsh,
+            CompletionShell::Fish,
+            CompletionShell::PowerShell,
+            CompletionShell::Nushell,
+        ] {
+            let script = generate_completion_script(&mut cmd, shell, "fav", false);
+            assert!(
+                script.contains("rename"),
+                "missing rename in {shell:?} completion"
+            );
+            assert!(
+                script.contains("--media"),
+                "missing --media in {shell:?} completion"
+            );
+            assert!(
+                script.contains("--to"),
+                "missing --to in {shell:?} completion"
+            );
+            assert!(
+                script.contains("--on-conflict"),
+                "missing --on-conflict in {shell:?} completion"
+            );
+            assert!(
+                script.contains("--subdirs"),
+                "missing --subdirs in {shell:?} completion"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_and_nushell_completions_support_mv_and_migrate_aliases() {
+        let mut cmd = build_command();
+
+        // 1. Nushell: BOTH dynamic and `--static` scripts must emit `export extern` definitions
+        //    for `fav mv` and `fav migrate` mirroring `fav rename` (F35).
+        for static_only in [false, true] {
+            let nu =
+                generate_completion_script(&mut cmd, CompletionShell::Nushell, "fav", static_only);
+            assert!(
+                nu.contains("export extern \"fav rename\" ["),
+                "missing rename extern (static_only={static_only})"
+            );
+            assert!(
+                nu.contains("export extern \"fav mv\" ["),
+                "missing mv extern (static_only={static_only})"
+            );
+            assert!(
+                nu.contains("export extern \"fav migrate\" ["),
+                "missing migrate extern (static_only={static_only})"
+            );
+            // Extract each alias extern block and verify it contains rename flags + dynamic completers.
+            for alias in ["mv", "migrate"] {
+                let header = format!("export extern \"fav {alias}\" [");
+                let after = nu.split_once(&header).expect("alias block present").1;
+                let block = after.split_once("\n  ]").expect("alias block closed").0;
+                assert!(block.contains("--to"), "missing --to in {alias} extern");
+                assert!(
+                    block.contains("--on-conflict"),
+                    "missing --on-conflict in {alias} extern"
+                );
+                assert!(
+                    block.contains("--subdirs"),
+                    "missing --subdirs in {alias} extern"
+                );
+                assert!(
+                    block.contains("--media"),
+                    "missing --media in {alias} extern"
+                );
+                if !static_only {
+                    assert!(
+                        block.contains("@\"nu-complete fav medias\""),
+                        "missing dynamic medias completer in {alias} extern:\n{block}"
+                    );
+                }
+            }
+        }
+
+        // 2. Bash completions (BOTH dynamic AND `--static`, P2-19): actually execute `bash` on
+        //    each generated script and verify `mv`/`migrate` normalize to `rename` for flags AND
+        //    `--to`/`--subdirs` values, restoring `COMP_WORDS` cleanly!
+        for static_only in [false, true] {
+            let bash_script =
+                generate_completion_script(&mut cmd, CompletionShell::Bash, "fav", static_only);
+            assert!(
+                bash_script.contains("_fav_call_static()"),
+                "missing _fav_call_static wrapper (static_only={static_only})"
+            );
+            if static_only {
+                assert!(
+                    !bash_script.contains("_fav_with_dynamic")
+                        && !bash_script.contains("_fav_dynamic_candidates"),
+                    "static Bash script must not emit dynamic completion wrapper"
+                );
+                assert!(
+                    bash_script.contains("complete -F _fav_call_static"),
+                    "static Bash script must bind _fav_call_static"
+                );
+            } else {
+                assert!(
+                    bash_script.contains("complete -F _fav_with_dynamic"),
+                    "dynamic Bash script must bind _fav_with_dynamic"
+                );
+            }
+
+            #[cfg(unix)]
+            {
+                let entry_fn = if static_only {
+                    "_fav_call_static"
+                } else {
+                    "_fav_with_dynamic"
+                };
+                let run_bash_comp = |words: &[&str], cword: usize| -> (Vec<String>, Vec<String>) {
+                    let mut words_decl = String::new();
+                    for w in words {
+                        words_decl.push('\'');
+                        words_decl.push_str(&w.replace('\'', "'\\''"));
+                        words_decl.push_str("' ");
+                    }
+                    let harness = format!(
+                        "{bash_script}\n\
+                         COMP_WORDS=({words_decl})\n\
+                         COMP_CWORD={cword}\n\
+                         COMPREPLY=()\n\
+                         {entry_fn} fav \"${{COMP_WORDS[$COMP_CWORD]}}\" \"${{COMP_WORDS[$((COMP_CWORD-1))]}}\"\n\
+                         printf 'REPLY:%s\\n' \"${{COMPREPLY[@]}}\"\n\
+                         printf 'WORDS:%s\\n' \"${{COMP_WORDS[@]}}\"\n"
+                    );
+                    let out = std::process::Command::new("bash")
+                        .arg("-c")
+                        .arg(harness)
+                        .output()
+                        .expect("run bash completion harness");
+                    assert!(
+                        out.status.success(),
+                        "bash completion harness failed (static_only={static_only}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let mut replies = Vec::new();
+                    let mut restored_words = Vec::new();
+                    for line in stdout.lines() {
+                        if let Some(r) = line.strip_prefix("REPLY:")
+                            && !r.is_empty()
+                        {
+                            replies.push(r.to_owned());
+                        } else if let Some(w) = line.strip_prefix("WORDS:") {
+                            restored_words.push(w.to_owned());
+                        }
+                    }
+                    (replies, restored_words)
+                };
+
+                let (ren_to, _) = run_bash_comp(&["fav", "rename", "--to", "r"], 3);
+                assert!(
+                    ren_to.iter().any(|r| r == "readable"),
+                    "expected readable for `fav rename --to r` (static_only={static_only}), got {ren_to:?}"
+                );
+
+                for alias in ["mv", "migrate"] {
+                    let (to_replies, words_after) = run_bash_comp(&["fav", alias, "--to", "r"], 3);
+                    assert!(
+                        to_replies.iter().any(|r| r == "readable"),
+                        "expected readable for `fav {alias} --to r` (static_only={static_only}), got {to_replies:?}"
+                    );
+                    assert!(
+                        !to_replies.iter().any(|r| r == "rename"),
+                        "must NOT return top-level subcommand `rename` for `fav {alias} --to r` (static_only={static_only}), got {to_replies:?}"
+                    );
+                    assert_eq!(
+                        words_after,
+                        vec!["fav", alias, "--to", "r"],
+                        "COMP_WORDS must be restored after static delegation (static_only={static_only})"
+                    );
+
+                    let (flag_replies, _) = run_bash_comp(&["fav", alias, "--on-c"], 2);
+                    assert!(
+                        flag_replies.iter().any(|r| r == "--on-conflict"),
+                        "expected --on-conflict for `fav {alias} --on-c` (static_only={static_only}), got {flag_replies:?}"
+                    );
+
+                    let (dir_prefixed, _) =
+                        run_bash_comp(&["fav", "-C", "/tmp/ws", alias, "--subdirs", "f"], 5);
+                    assert!(
+                        dir_prefixed.iter().any(|r| r == "flatten"),
+                        "expected flatten for `fav -C /tmp/ws {alias} --subdirs f` (static_only={static_only}), got {dir_prefixed:?}"
+                    );
+                }
+            }
         }
     }
 }

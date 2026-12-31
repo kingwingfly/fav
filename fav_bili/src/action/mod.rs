@@ -9,6 +9,7 @@ pub mod like;
 pub mod list;
 pub mod media;
 pub mod pull;
+pub mod rename;
 pub mod schedule;
 pub mod status;
 pub mod sync;

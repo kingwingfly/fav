@@ -716,11 +716,12 @@ pub async fn fetch(ctx: &AppContext, mut opts: FetchOptions) -> AppResult<()> {
         }
     }
 
-    // Phase 4: Backfill UP metadata ONLY for active medias still missing any `media_up` link.
+    // Phase 4: Backfill UP/owner metadata for active medias missing any `media_up` link OR
+    // multi-UP collaborations still lacking an authoritative `is_owner = true` row.
     // Unless `--full` / `--refresh-status` is passed, skip terminal/errored states to avoid wasted `/view` calls.
     let missing_up_medias: Vec<media::Model> = ctx
         .db
-        .all_active_medias_without_up()
+        .all_active_medias_needing_owner_backfill()
         .await?
         .into_iter()
         .filter(|m| {
@@ -767,7 +768,9 @@ pub async fn fetch(ctx: &AppContext, mut opts: FetchOptions) -> AppResult<()> {
             .buffer_unordered(api_concurrency);
 
         let mut ups: HashMap<i64, Up> = HashMap::new();
-        let mut links: Vec<media_up::Model> = Vec::new();
+        let mut owner_links: Vec<media_up::Model> = Vec::new();
+        let mut staff_links: Vec<media_up::Model> = Vec::new();
+        let mut seen_staff_pairs: HashSet<(i64, i64)> = HashSet::new();
 
         while let Some((m, res)) = tasks.next().await {
             if let Some(ref pb) = pb {
@@ -777,19 +780,28 @@ pub async fn fetch(ctx: &AppContext, mut opts: FetchOptions) -> AppResult<()> {
                 Ok(info) => {
                     summary.metadata_backfilled += 1;
                     ups.insert(info.owner.mid, info.owner.clone());
-                    links.push(media_up::Model {
+                    owner_links.push(media_up::Model {
                         id: m.id,
                         up_id: info.owner.mid,
                         from_up_feed: false,
+                        is_owner: true,
                     });
                     if let Some(staff) = info.staff {
                         for member in staff {
                             ups.insert(member.mid, member.clone());
-                            links.push(media_up::Model {
-                                id: m.id,
-                                up_id: member.mid,
-                                from_up_feed: false,
-                            });
+                            // Bilibili `staff` includes the primary owner; skip duplicates and
+                            // prefer `is_owner = true` from `owner_links`.
+                            if member.mid == info.owner.mid {
+                                continue;
+                            }
+                            if seen_staff_pairs.insert((m.id, member.mid)) {
+                                staff_links.push(media_up::Model {
+                                    id: m.id,
+                                    up_id: member.mid,
+                                    from_up_feed: false,
+                                    is_owner: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -840,8 +852,11 @@ pub async fn fetch(ctx: &AppContext, mut opts: FetchOptions) -> AppResult<()> {
                 }))
                 .await?;
         }
-        if !links.is_empty() {
-            ctx.db.upsert_media_ups(links).await?;
+        if !owner_links.is_empty() {
+            ctx.db.upsert_owner_media_ups(owner_links).await?;
+        }
+        if !staff_links.is_empty() {
+            ctx.db.upsert_media_ups(staff_links).await?;
         }
     }
 
@@ -1145,7 +1160,8 @@ async fn persist_set_page_batch(
     let mut media_models = Vec::with_capacity(items.len());
     let mut media_set_links = Vec::with_capacity(items.len());
     let mut discovered_ups: HashMap<i64, up::Model> = HashMap::new();
-    let mut media_up_links: Vec<media_up::Model> = Vec::new();
+    let mut owner_media_up_links: Vec<media_up::Model> = Vec::new();
+    let mut fallback_media_up_links: Vec<media_up::Model> = Vec::new();
     let mut invalidated_ids: Vec<i64> = Vec::new();
 
     for m in items {
@@ -1168,20 +1184,22 @@ async fn persist_set_page_batch(
                     resume_page: None,
                 },
             );
-            media_up_links.push(media_up::Model {
+            owner_media_up_links.push(media_up::Model {
                 id: m.id,
                 up_id: upper.mid,
                 from_up_feed: false,
+                is_owner: true,
             });
         }
         if let Some(owner_mid) = season_owner_mid
             && owner_mid > 0
             && linked_up_mid != Some(owner_mid)
         {
-            media_up_links.push(media_up::Model {
+            fallback_media_up_links.push(media_up::Model {
                 id: m.id,
                 up_id: owner_mid,
                 from_up_feed: false,
+                is_owner: false,
             });
         }
         media_set_links.push(media_set::Model { id: m.id, set_id });
@@ -1225,8 +1243,11 @@ async fn persist_set_page_batch(
     if !discovered_ups.is_empty() {
         ctx.db.upsert_ups(discovered_ups.into_values()).await?;
     }
-    if !media_up_links.is_empty() {
-        ctx.db.upsert_media_ups(media_up_links).await?;
+    if !owner_media_up_links.is_empty() {
+        ctx.db.upsert_owner_media_ups(owner_media_up_links).await?;
+    }
+    if !fallback_media_up_links.is_empty() {
+        ctx.db.upsert_media_ups(fallback_media_up_links).await?;
     }
 
     for inv_id in invalidated_ids {
@@ -1278,6 +1299,7 @@ async fn persist_up_page_batch(
             id: m.id,
             up_id,
             from_up_feed: true,
+            is_owner: false,
         });
         media_models.push(media::Model {
             id: m.id,
@@ -1847,16 +1869,19 @@ mod tests {
                 id: 201,
                 up_id: 7,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 102,
                 up_id: 7,
                 from_up_feed: false,
+                is_owner: false,
             },
             media_up::Model {
                 id: 999,
                 up_id: 7,
                 from_up_feed: false,
+                is_owner: false,
             },
         ])
         .await
@@ -2698,11 +2723,13 @@ mod tests {
                 id: 101,
                 up_id: 77,
                 from_up_feed: true,
+                is_owner: false,
             },
             media_up::Model {
                 id: 102,
                 up_id: 77,
                 from_up_feed: true,
+                is_owner: false,
             },
         ])
         .await
@@ -2843,5 +2870,246 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase4_collab_staff_deduplicates_owner_and_marks_only_owner_is_owner() {
+        let base = spawn_http(|target| {
+            let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+            match path {
+                "/x/web-interface/nav" => r#"{"code":0,"data":{"isLogin":true,"mid":1,"uname":"A","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#.to_owned(),
+                "/x/frontend/finger/spi" => r#"{"code":0,"data":{"b_3":"B3","b_4":"B4"}}"#.to_owned(),
+                "/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket" => r#"{"code":0,"data":{"ticket":"t","created_at":1,"ttl":3600}}"#.to_owned(),
+                "/x/v3/fav/folder/created/list-all" => r#"{"code":0,"data":{"count":1,"list":[{"id":10,"title":"S","media_count":1}]}}"#.to_owned(),
+                "/x/v3/fav/folder/collected/list" => r#"{"code":0,"data":{"count":0,"list":[],"has_more":false}}"#.to_owned(),
+                "/x/v3/fav/resource/list" => r#"{"code":0,"data":{"has_more":false,"medias":[{"id":900,"bv_id":"BV17x411w7KC","title":"Collab Video","type":2,"attr":0}]}}"#.to_owned(),
+                "/x/web-interface/wbi/view" => r#"{
+                "code": 0,
+                "data": {
+                    "aid": 900,
+                    "bvid": "BV17x411w7KC",
+                    "title": "Collab Video",
+                    "owner": { "mid": 500, "name": "PrimaryOwner" },
+                    "staff": [
+                        { "mid": 500, "name": "PrimaryOwner" },
+                        { "mid": 10, "name": "GuestSmallerId" },
+                        { "mid": 10, "name": "GuestSmallerId" }
+                    ],
+                    "pages": [{ "cid": 9001, "page": 1, "part": "P1", "duration": 60 }]
+                }
+            }"#.to_owned(),
+                _ => r#"{"code":0,"data":{}}"#.to_owned(),
+            }
+        })
+        .await;
+
+        let db = Db::open_in_memory().await.unwrap();
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=s".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 10,
+            name: "S".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: false,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 10,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+
+        let (_tmp, ctx) = test_ctx_with_cfg(base, Config::default(), db);
+        fetch(
+            &ctx,
+            FetchOptions {
+                sets_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Both owner (500) and guest (10) are linked in `media_up`, and `primary_ups_for_media_ids`
+        // MUST pick PrimaryOwner (mid=500, is_owner=true) over GuestSmallerId (mid=10, is_owner=false)!
+        let mut linked = ctx.db.get_up_ids_of_media(900).await.unwrap();
+        linked.sort_unstable();
+        assert_eq!(linked, vec![10, 500]);
+
+        let primary = ctx.db.primary_ups_for_media_ids(&[900]).await.unwrap();
+        assert_eq!(primary.get(&900), Some(&(500, "PrimaryOwner".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn phase4_heals_migrated_ownerless_multi_up_active_collab() {
+        let view_hits = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let hits_c = view_hits.clone();
+        let base = spawn_http(move |target| {
+            let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+            match path {
+                "/x/web-interface/nav" => r#"{"code":0,"data":{"isLogin":true,"mid":1,"uname":"A","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#.to_owned(),
+                "/x/frontend/finger/spi" => r#"{"code":0,"data":{"b_3":"B3","b_4":"B4"}}"#.to_owned(),
+                "/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket" => r#"{"code":0,"data":{"ticket":"t","created_at":1,"ttl":3600}}"#.to_owned(),
+                "/x/v3/fav/folder/created/list-all" => r#"{"code":0,"data":{"count":1,"list":[{"id":10,"title":"S","media_count":1}]}}"#.to_owned(),
+                "/x/v3/fav/folder/collected/list" => r#"{"code":0,"data":{"count":0,"list":[],"has_more":false}}"#.to_owned(),
+                "/x/v3/fav/resource/list" => r#"{"code":0,"data":{"has_more":false,"medias":[{"id":910,"bv_id":"BV17x411w7KC","title":"Migrated Collab","type":2,"attr":0}]}}"#.to_owned(),
+                "/x/web-interface/wbi/view" => {
+                    if let Some(aid) = query_param(target, "aid").and_then(|s| s.parse::<i64>().ok()) {
+                        hits_c.lock().unwrap().push(aid);
+                    }
+                    r#"{
+                "code": 0,
+                "data": {
+                    "aid": 910,
+                    "bvid": "BV17x411w7KC",
+                    "title": "Migrated Collab",
+                    "owner": { "mid": 500, "name": "TrueOwner" },
+                    "staff": [
+                        { "mid": 500, "name": "TrueOwner" },
+                        { "mid": 10, "name": "GuestFeedUp" }
+                    ],
+                    "pages": [{ "cid": 9101, "page": 1, "part": "P1", "duration": 60 }]
+                }
+            }"#.to_owned()
+                }
+                _ => r#"{"code":0,"data":{}}"#.to_owned(),
+            }
+        })
+        .await;
+
+        let db = Db::open_in_memory().await.unwrap();
+        db.upsert_account(account::Model {
+            account_id: 1,
+            name: "Alice".to_owned(),
+            cookies: "SESSDATA=s".to_owned(),
+            state: AccountState::Active.to_string(),
+            refresh_token: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_sets([set::Model {
+            set_id: 10,
+            name: "S".to_owned(),
+            count: 1,
+            state: SetState::Active.to_string(),
+            kind: SetKind::Created.to_string(),
+            owner_mid: Some(1),
+            sync_complete: true,
+            resume_page: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_set_accounts([set_account::Model {
+            set_id: 10,
+            account_id: 1,
+        }])
+        .await
+        .unwrap();
+        db.upsert_ups([
+            up::Model {
+                up_id: 10,
+                name: "GuestFeedUp".to_owned(),
+                state: UpState::Inactive.to_string(),
+                sync_complete: false,
+                resume_page: None,
+            },
+            up::Model {
+                up_id: 500,
+                name: "TrueOwner".to_owned(),
+                state: UpState::Inactive.to_string(),
+                sync_complete: false,
+                resume_page: None,
+            },
+        ])
+        .await
+        .unwrap();
+        db.upsert_medias([media::Model {
+            id: 910,
+            bv_id: "BV17x411w7KC".to_owned(),
+            title: "Migrated Collab".to_owned(),
+            r#type: MediaType::Video.to_string(),
+            state: MediaState::Completed.to_string(),
+            retry_count: 0,
+            last_error: None,
+            updated_at: None,
+        }])
+        .await
+        .unwrap();
+        db.upsert_media_sets([media_set::Model {
+            id: 910,
+            set_id: 10,
+        }])
+        .await
+        .unwrap();
+        // Migrated multi-UP collab: GuestFeedUp has `from_up_feed = true`, both have `is_owner = false`.
+        db.upsert_media_ups([
+            media_up::Model {
+                id: 910,
+                up_id: 10,
+                from_up_feed: true,
+                is_owner: false,
+            },
+            media_up::Model {
+                id: 910,
+                up_id: 500,
+                from_up_feed: false,
+                is_owner: false,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let before = db.primary_up_infos_for_media_ids(&[910]).await.unwrap();
+        assert_eq!(
+            before.get(&910).map(|p| (p.up_id, p.is_owner)),
+            Some((10, false))
+        );
+
+        let (_tmp, ctx) = test_ctx_with_cfg(base, Config::default(), db);
+        fetch(
+            &ctx,
+            FetchOptions {
+                sets_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*view_hits.lock().unwrap(), vec![910]);
+        let after = ctx.db.primary_up_infos_for_media_ids(&[910]).await.unwrap();
+        assert_eq!(
+            after.get(&910),
+            Some(&crate::db::PrimaryUp {
+                up_id: 500,
+                name: "TrueOwner".to_owned(),
+                is_owner: true,
+            })
+        );
+        // Subsequent fetch must NOT re-query `/view` once owner is healed!
+        view_hits.lock().unwrap().clear();
+        fetch(
+            &ctx,
+            FetchOptions {
+                sets_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(view_hits.lock().unwrap().is_empty());
     }
 }

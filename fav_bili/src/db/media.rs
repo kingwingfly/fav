@@ -5,14 +5,14 @@ use sea_orm::{
     ColumnTrait as _, Condition, ConnectionTrait as _, DatabaseBackend, EntityTrait as _,
     IntoActiveModel as _, PaginatorTrait as _, QueryFilter as _, QueryOrder as _, QuerySelect as _,
     Statement, TransactionTrait as _,
-    sea_query::{Expr, OnConflict, Query},
+    sea_query::{Expr, ExprTrait as _, OnConflict, Query},
 };
 use serde::Serialize;
 
 use super::{CHUNK_SIZE, Db, now_unix, set::PRUNE_SETS_SQL, up::PRUNE_UPS_SQL};
 use crate::{
-    entity::{account, media, media_set, media_up, set, set_account, up, up_account},
-    state::{AccountState, MediaState, SetState, UpState},
+    entity::{account, media, media_page, media_set, media_up, set, set_account, up, up_account},
+    state::{AccountState, MediaPageState, MediaState, SetState, UpState},
 };
 
 const MAX_ERROR_LEN: usize = 512;
@@ -503,6 +503,59 @@ impl Db {
             .map_err(Into::into)
     }
 
+    /// Return active medias needing UP/owner metadata backfill:
+    /// - active medias with no `media_up` row at all, OR
+    /// - active medias with multiple `media_up` rows (`>= 2`) and no authoritative `is_owner = 1`
+    ///   row (e.g. migrated collaborations left ownerless by Migration #5).
+    pub async fn all_active_medias_needing_owner_backfill(&self) -> Result<Vec<media::Model>> {
+        let has_any_up = Query::select()
+            .expr(Expr::val(1))
+            .from(media_up::Entity)
+            .and_where(
+                Expr::col((media_up::Entity, media_up::Column::Id))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .to_owned();
+        let has_owner = Query::select()
+            .expr(Expr::val(1))
+            .from(media_up::Entity)
+            .and_where(
+                Expr::col((media_up::Entity, media_up::Column::Id))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .and_where(Expr::col((media_up::Entity, media_up::Column::IsOwner)).eq(true))
+            .to_owned();
+        let has_multiple_ups = Query::select()
+            .expr(Expr::val(1))
+            .from(media_up::Entity)
+            .and_where(
+                Expr::col((media_up::Entity, media_up::Column::Id))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .group_by_col((media_up::Entity, media_up::Column::Id))
+            .and_having(
+                Expr::col((media_up::Entity, media_up::Column::UpId))
+                    .count()
+                    .gte(2),
+            )
+            .to_owned();
+
+        media::Entity::find()
+            .filter(
+                Condition::all().add(active_media_condition()).add(
+                    Condition::any().add(Expr::exists(has_any_up).not()).add(
+                        Condition::all()
+                            .add(Expr::exists(has_multiple_ups))
+                            .add(Expr::exists(has_owner).not()),
+                    ),
+                ),
+            )
+            .order_by_asc(media::Column::Id)
+            .all(&self.conn)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn all_active_pending_medias(&self) -> Result<Vec<media::Model>> {
         media::Entity::find()
             .filter(
@@ -637,6 +690,53 @@ impl Db {
     pub async fn completed_medias(&self, active_only: bool) -> Result<Vec<media::Model>> {
         let mut query = media::Entity::find()
             .filter(media::Column::State.eq(MediaState::Completed))
+            .order_by_asc(media::Column::Id);
+        if active_only {
+            query = query.filter(active_media_condition());
+        }
+        query.all(&self.conn).await.map_err(Into::into)
+    }
+
+    /// Return medias eligible for disk reconciliation: all `Completed` medias, plus when
+    /// `include_partial` is `true`, `Pending`, `Failed`, and `Downloading` medias that already
+    /// have at least one `Completed` `media_page` row. Never includes `Skipped`, `Expired`, or
+    /// `PermissionDenied`.
+    pub async fn reconcilable_medias(
+        &self,
+        active_only: bool,
+        include_partial: bool,
+    ) -> Result<Vec<media::Model>> {
+        if !include_partial {
+            return self.completed_medias(active_only).await;
+        }
+
+        let has_completed_page = Query::select()
+            .expr(Expr::val(1))
+            .from(media_page::Entity)
+            .and_where(
+                Expr::col((media_page::Entity, media_page::Column::MediaId))
+                    .equals((media::Entity, media::Column::Id)),
+            )
+            .and_where(
+                Expr::col((media_page::Entity, media_page::Column::State))
+                    .eq(MediaPageState::Completed.as_str()),
+            )
+            .to_owned();
+
+        let state_cond = Condition::any()
+            .add(media::Column::State.eq(MediaState::Completed.as_str()))
+            .add(
+                Condition::all()
+                    .add(media::Column::State.is_in([
+                        MediaState::Pending.as_str(),
+                        MediaState::Failed.as_str(),
+                        MediaState::Downloading.as_str(),
+                    ]))
+                    .add(Expr::exists(has_completed_page)),
+            );
+
+        let mut query = media::Entity::find()
+            .filter(state_cond)
             .order_by_asc(media::Column::Id);
         if active_only {
             query = query.filter(active_media_condition());
